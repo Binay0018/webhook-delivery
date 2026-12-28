@@ -1,8 +1,8 @@
-# Webhook Delivery Service — Phase 2
+# Webhook Delivery Service — Phase 3
 
-A production-style, multi-tenant webhook delivery service built phase by phase. Customers authenticate with OAuth, manage endpoints and API keys, and will ingest events that are fanned out, signed, retried with jitter, dead-lettered, and replayed.
+A production-style, multi-tenant webhook delivery service built phase by phase. Customers authenticate with OAuth, manage endpoints and API keys, and ingest events that are fanned out, signed, retried with jitter, dead-lettered, and replayed.
 
-> **Phase 2 status:** OAuth sign-in (GitHub and Google via Better Auth + Prisma adapter), dashboard shell, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing-secret storage and rotation, and the PostgreSQL outbox column (`Delivery.enqueuedAt`) are implemented and tested. **Vercel is PostgreSQL-only:** the web app has no Redis env setting or Redis client. The worker outbox dispatcher (about 1s poll), periodic sweeper runner, HTTP delivery loop, event ingestion API, replay, auto-disable transitions, demo receiver, S3, and k6 tests arrive in later phases.
+> **Phase 3 status:** OAuth, dashboard shell, API keys, endpoints, signing-secret rotation, and the PostgreSQL outbox column from Phase 2 remain in place. Phase 3 adds `POST /api/events`: API-key authentication, Zod validation, a 256 KiB raw-body limit, tenant-scoped idempotency including concurrent-request races, and one-transaction fan-out to all tenant endpoints (including paused/disabled ones). Payloads are stored inline in PostgreSQL (S3 offload above 32 KiB is deferred to **Phase 7**). **Vercel is PostgreSQL-only:** the web app has no Redis env setting or Redis client. The worker outbox dispatcher (about 1s poll), periodic sweeper runner, HTTP delivery loop, replay, auto-disable transitions, demo receiver, S3, and k6 tests arrive in later phases.
 
 ## Repository layout
 
@@ -21,16 +21,19 @@ webhook-delivery/
 │   │   ├── api/auth/[...all]/route.ts        # Better Auth handler
 │   │   ├── api/api-keys/…                    # list/create, revoke
 │   │   ├── api/endpoints/…                   # CRUD, disable, enable, rotate secret
+│   │   ├── api/events/route.ts               # Phase 3 API-key event ingestion
 │   │   ├── dashboard/…                       # protected overview, endpoints, API keys
 │   │   ├── sign-in/page.tsx                  # OAuth sign-in
 │   │   └── page.tsx                          # public landing page
 │   ├── components/                           # client managers and auth UI
 │   ├── generated/prisma/                     # generated client (gitignored)
 │   ├── lib/
-│   │   ├── api/route.ts                      # auth wrapper, JSON errors
+│   │   ├── api/body.ts                       # streaming byte-limited request reader
+│   │   ├── api/route.ts                      # session auth wrapper, Origin check, JSON errors
 │   │   ├── crypto/secrets.ts                 # whk_ keys, whsec_ AES-256-GCM envelope
 │   │   ├── delivery/                         # job IDs and full-jitter backoff (pure)
 │   │   ├── endpoints/                        # Zod schemas + endpoint service
+│   │   ├── events/                           # ingestion Zod schemas + transactional service
 │   │   ├── security/webhook-url.ts           # creation-time URL/SSRF validation
 │   │   ├── api-keys.ts, auth.ts, auth-client.ts, auth-session.ts
 │   │   ├── env.ts                            # web schema + worker-only parseWorkerEnv()
@@ -54,7 +57,7 @@ webhook-delivery/
 ## Architecture (target system)
 
 ```text
-Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpoints)
+Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpoints, event ingestion)
                          │
                          │ writes Event + Delivery rows (enqueuedAt = null)
                          │ PostgreSQL only; NO Redis client, NO bridge
@@ -69,13 +72,13 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
                          ▼
                   Redis 8.10 (Railway, private)
                          │
-                  Large payloads / DLQ archives ──▶ Private S3 bucket
+                  Large payloads / DLQ archives ──▶ Private S3 bucket (Phase 7)
 ```
 
 - **PostgreSQL is the source of truth.** Events and deliveries are durable before Redis sees anything.
 - **Vercel never touches Redis.** It writes PostgreSQL only. `REDIS_URL` is not part of the web environment schema, and `src/worker/` is not imported by any web route.
 - **The worker owns Redis.** A future outbox dispatcher polls due `PENDING` deliveries with `enqueuedAt IS NULL` about every second and enqueues them using deterministic job IDs. The sweeper repairs lost jobs. The worker also performs HTTP deliveries, retries, dead-lettering, auto-disable, and rate limiting of outbound scheduling.
-- **S3** stores large payloads and dead-letter archives (later phase).
+- **S3** stores large payloads and dead-letter archives in Phase 7; Phase 3 stores ingestion payloads inline in `Event.payload`. Payloads above the 32 KiB inline threshold will move to S3 in Phase 7, with inline storage retained up to the 256 KiB request limit until then.
 
 ## Approved decisions
 
@@ -93,7 +96,8 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
 | Delivery contract | `X-Webhook-Id = Event.id`; fresh `X-Webhook-Timestamp` Unix seconds and `X-Webhook-Signature = v1=hex(HMAC-SHA256(secret, messageId + "." + timestamp + "." + rawBodyBytes))` per attempt; multiple `v1=` signatures during overlap; timestamp ±300s checked before HMAC. |
 | API keys | `whk_` + 32 random bytes (base64url). Shown once; stored as SHA-256 hex (`keyHash`, unique) + 12-char display prefix. Revocation is immediate. |
 | Signing secrets | `whsec_` + 32 random bytes (base64url). Stored AES-256-GCM with random 96-bit IV and 128-bit tag in a versioned envelope. Rotation overlap defaults to 24h (`SIGNING_SECRET_OVERLAP_HOURS`), configurable including `0`. |
-| Idempotency | `POST /api/events` (later phase) returns `202`; duplicate matching key/hash returns `202` + `Idempotent-Replayed: true`; differing hash returns `409`; cross-tenant access returns `404`; max body 256 KiB; S3 offload above 32 KiB. |
+| Idempotency | `POST /api/events` returns `202`; duplicate matching `(userId, Idempotency-Key)` and raw-body SHA-256 returns `202` + `Idempotent-Replayed: true`; differing hash returns `409`; keys are tenant-scoped, so another tenant's key/event is never visible (future cross-tenant ID lookups return `404`); max raw body 256 KiB; payloads stored inline in Phase 3; S3 offload above 32 KiB deferred to Phase 7. |
+| Event ingestion | `POST /api/events` uses `Authorization: Bearer whk_...` and `Idempotency-Key`; JSON body `{ "type": "...", "payload": { ... } }`; raw body is stored byte-for-byte in `Event.payload`; one transaction inserts the Event and fans out `PENDING` Deliveries (`enqueuedAt = null`) to every endpoint for the tenant, including disabled/auto-disabled endpoints (their rows stay paused). No Redis/worker call. |
 | SSRF / delivery safety | Creation-time rejects non-HTTPS, credentials, fragments, private/loopback/link-local/CGNAT/metadata/multicast/reserved/IPv4-mapped IPv6, and private hostnames. Send-time DNS resolution and pinned lookup happen in the worker. Loopback allowed only when `NODE_ENV !== "production"` and `ALLOW_LOCALHOST_WEBHOOKS=true`. No proxies or redirects; 5s timeout later. |
 | Rate limits | Per-customer Redis token bucket (burst 10, refill 5 tokens/s) delays scheduling but never drops events; implemented worker-side because Vercel has no Redis access. |
 | Metrics | Queue depth = `PENDING` for `ACTIVE`; paused count = `PENDING` for disabled endpoints; success rate = `SUCCEEDED / (SUCCEEDED + DEAD_LETTER)`; p95 over attempt `latencyMs`. |
@@ -110,6 +114,8 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
   - GitHub: `http://localhost:3000/api/auth/callback/github`
   - Google: `http://localhost:3000/api/auth/callback/google`
 - Better Auth creates the user/session/account rows. `User.isDemo` is read from PostgreSQL; demo users are blocked from mutation services and a `session.create.before` hook refuses to issue a session for a demo user.
+- **Account linking policy:** `createAuth` configures `account.accountLinking` with `enabled: true`, `trustedProviders: []`, `requireLocalEmailVerified: true`, `allowDifferentEmails: false`, and `allowUnlinkingAll: false`. GitHub and Google are deliberately **not** trusted providers because trusted providers can implicitly link even when the provider's `email_verified` claim is false. With both the OAuth email and existing local user verified, implicit linking succeeds; if either one is unverified, linking is refused (`account not linked`) and no session/account is created. Integration tests cover the verified link, provider-unverified rejection, and local-unverified rejection.
+- **Session mutation Origin verification:** Better Auth's built-in `originCheckMiddleware` validates `Origin` on non-GET auth endpoints (including `/sign-out` and other session mutations) against `trustedOrigins: [env.APP_URL]`. `advanced.disableOriginCheck: false` keeps this enabled under `NODE_ENV=test` (Better Auth otherwise defaults it off in tests), so the integration test exercises production behavior: a foreign Origin gets `403`. Session-authenticated management API mutations also call `assertTrustedOrigin()` in `withApiAuth`, comparing the `Origin` header with the origin of `APP_URL` and returning `403 invalid_origin` on mismatch; the same test verifies both the auth endpoint and `POST /api/api-keys`.
 - Sign out is handled by the dashboard header client button.
 
 ### API keys
@@ -118,7 +124,7 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
   - `GET /api/api-keys` — list safe fields (id, name, prefix, lastUsedAt, revokedAt, createdAt).
   - `POST /api/api-keys` — `{ "name": "Production" }` → `201 { apiKey, secret }`; secret is shown once.
   - `POST /api/api-keys/:id/revoke` — sets `revokedAt`; repeat revoke returns `409`; cross-tenant IDs return `404`.
-- `authenticateApiKey()` (for Phase 3 ingestion) accepts `Authorization: Bearer whk_...`, rejects revoked/demo/unknown keys with `null`, and updates `lastUsedAt`.
+- `authenticateApiKey()` (used by Phase 3 ingestion) accepts `Authorization: Bearer whk_...`, rejects revoked/demo/unknown keys with `null`, and updates `lastUsedAt`.
 
 ### Endpoints and signing secrets
 
@@ -140,7 +146,128 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
 ### PostgreSQL outbox change
 
 - Migration `20261228100000_phase2_outbox_auth_endpoints` adds nullable `Delivery.enqueuedAt` and partial index `Delivery_outbox_due_idx` on `(nextAttemptAt, id) WHERE enqueuedAt IS NULL AND status = 'PENDING'`.
-- `enqueuedAt = null` means "not yet handed to BullMQ by the worker dispatcher". Ingest, replay, and re-enable always write/leave null. The worker dispatcher and marking `enqueuedAt` are built in the worker phase; Phase 2 only implements the column and the re-enable reset.
+- `enqueuedAt = null` means "not yet handed to BullMQ by the worker dispatcher". Ingest (Phase 3), replay (later), and re-enable (Phase 2) always write/leave null. The worker dispatcher and marking `enqueuedAt` are built in the worker phase.
+
+## Phase 3 features
+
+### `POST /api/events` ingestion API
+
+- **Authentication:** `Authorization: Bearer whk_...`; missing, malformed, unknown, revoked, and demo-user keys return `401 { "error": { "code": "unauthorized", ... } }`. `ApiKey.lastUsedAt` is updated on success.
+- **Required header:** `Idempotency-Key` — trimmed, 1–255 characters, no control characters. Missing/invalid returns `422 validation_error`.
+- **Body:** JSON object validated with Zod and strict keys:
+  ```json
+  {
+    "type": "order.created",
+    "payload": { "id": "ord_123", "total": 4900 }
+  }
+  ```
+  `type` is trimmed, 1–100 chars, starts with letter/digit, then letters/digits/`.`/`_`/`-`. `payload` must be a JSON object. Extra top-level keys, missing `type`, arrays/primitives for `payload`, and invalid JSON are rejected (`400 invalid_json` for unreadable/non-JSON bodies, `422 validation_error` for schema failures).
+- **Size limit:** 256 KiB (262,144 bytes) of raw request body. `Content-Length` is checked first and the stream is counted incrementally; over-limit returns `413 { "error": { "code": "payload_too_large", "message": "Request body exceeds the 256 KiB limit." } }`. An exact 262,144-byte body is accepted.
+- **Success response:** `202 Accepted` (not 201) with:
+  ```json
+  {
+    "event": {
+      "id": "uuid",
+      "type": "order.created",
+      "idempotencyKey": "client-key",
+      "payloadSize": 71,
+      "deliveryCount": 3,
+      "createdAt": "2027-..."
+    }
+  }
+  ```
+  `deliveryCount` includes paused deliveries for disabled/auto-disabled endpoints. A tenant with no endpoints gets `202` with `deliveryCount: 0`.
+- **Idempotency and concurrency:** uniqueness is `Event(userId, idempotencyKey)`. `requestHash` is SHA-256 of the **raw request bytes**, and the raw body is stored byte-for-byte in `Event.payload` for later signing. There is no pre-insert lookup: every request attempts the same transaction, and PostgreSQL's unique index arbitrates concurrent races. The losing transaction rolls back with `P2002`, then:
+  - same key + same hash → `202` with header `Idempotent-Replayed: true`, returning the existing event id with no new deliveries;
+  - same key + different hash → `409 conflict` (`Idempotency-Key was already used with a different request body.`).
+  - Keys are tenant-scoped: another tenant can reuse the same key/body independently and never sees this tenant's event. Future cross-tenant resource-ID lookups return `404`.
+- **Transactional fan-out:** one transaction inserts `Event` and `Delivery` rows for **all** endpoints belonging to that tenant, including `DISABLED` and `AUTO_DISABLED` endpoints. Every delivery is `PENDING`, `runNumber = 1`, `attemptCount = 0`, `replayCount = 0`, `nextAttemptAt = now`, and `enqueuedAt = null`. Disabled endpoints' rows remain paused; the worker dispatcher only picks `ACTIVE` endpoints. There is no Redis, BullMQ, or worker call on the web side.
+- **Inline payloads (Phase 3):** `Event.payload` holds the raw bytes, `payloadS3Key = null`, and `payloadSize = raw byte length`. S3 offload above 32 KiB is intentionally deferred to Phase 7.
+- **No schema migration needed:** Phase 3 uses the existing `Event_payload_source_check`, `Event_payload_size_check`, and unique index `(userId, idempotencyKey)`.
+
+### Try ingestion with PowerShell
+
+Prerequisites: PostgreSQL is running, migrations/seeds are applied, `npm run dev` is running, and you have signed in to create at least one endpoint and one API key in the dashboard (copy the `whk_...` key when shown). These commands work in Windows PowerShell 5.1:
+
+```powershell
+function Send-WebhookEvent {
+  param(
+    [string]$BaseUrl = "http://localhost:3000",
+    [Parameter(Mandatory = $true)][string]$ApiKey,
+    [Parameter(Mandatory = $true)][string]$IdempotencyKey,
+    [Parameter(Mandatory = $true)][string]$JsonBody
+  )
+
+  $headers = @{
+    Authorization     = "Bearer $ApiKey"
+    "Idempotency-Key" = $IdempotencyKey
+  }
+
+  try {
+    $response = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$BaseUrl/api/events" `
+      -Headers $headers -ContentType "application/json; charset=utf-8" `
+      -Body ([System.Text.Encoding]::UTF8.GetBytes($JsonBody))
+    return [pscustomobject]@{
+      StatusCode = [int]$response.StatusCode
+      Replayed   = $response.Headers["Idempotent-Replayed"]
+      Body       = $response.Content
+    }
+  } catch {
+    $webResponse = $_.Exception.HttpResponseMessage
+    if ($null -eq $webResponse) { $webResponse = $_.Exception.Response }
+    if ($null -eq $webResponse) { throw }
+
+    $errorBody = $_.ErrorDetails.Message
+    if (-not $errorBody -and ($webResponse -is [System.Net.HttpWebResponse])) {
+      $reader = New-Object System.IO.StreamReader($webResponse.GetResponseStream())
+      try { $errorBody = $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } elseif (-not $errorBody -and $webResponse.Content) {
+      $errorBody = $webResponse.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    }
+
+    return [pscustomobject]@{
+      StatusCode = [int]$webResponse.StatusCode
+      Replayed   = $null
+      Body       = $errorBody
+    }
+  }
+}
+
+$baseUrl = "http://localhost:3000"
+$apiKey  = "whk_PASTE_YOUR_KEY_HERE"
+
+# 1) First request -> 202, no Idempotent-Replayed header.
+$key  = [guid]::NewGuid().ToString()
+$body = @{ type = "order.created"; payload = @{ id = "ord_123"; total = 4900 } } |
+  ConvertTo-Json -Depth 10 -Compress
+Send-WebhookEvent -BaseUrl $baseUrl -ApiKey $apiKey -IdempotencyKey $key -JsonBody $body
+
+# 2) Exact retry -> 202 with Replayed = true and the same event id.
+Send-WebhookEvent -BaseUrl $baseUrl -ApiKey $apiKey -IdempotencyKey $key -JsonBody $body
+
+# 3) Same key with a different body -> 409 conflict.
+$differentBody = @{ type = "order.created"; payload = @{ id = "ord_999"; total = 100 } } |
+  ConvertTo-Json -Depth 10 -Compress
+Send-WebhookEvent -BaseUrl $baseUrl -ApiKey $apiKey -IdempotencyKey $key -JsonBody $differentBody
+
+# 4) Invalid schema -> 422 validation_error.
+Send-WebhookEvent -BaseUrl $baseUrl -ApiKey $apiKey -IdempotencyKey ([guid]::NewGuid().ToString()) `
+  -JsonBody '{"type":"order.created","payload":[1,2,3]}'
+
+# 5) Oversized body (> 256 KiB) -> 413 payload_too_large.
+$bigBody = @{ type = "order.created"; payload = @{ blob = ("x" * 270000) } } |
+  ConvertTo-Json -Depth 5 -Compress
+Send-WebhookEvent -BaseUrl $baseUrl -ApiKey $apiKey -IdempotencyKey ([guid]::NewGuid().ToString()) -JsonBody $bigBody
+```
+
+Inspect the persisted event and fan-out rows:
+
+```powershell
+docker compose exec -T postgres psql -U webhook -d webhook_delivery -c 'SELECT e."id", e."type", e."idempotencyKey", e."payloadSize", count(d."id") AS deliveries FROM "Event" e LEFT JOIN "Delivery" d ON d."eventId" = e."id" GROUP BY e."id" ORDER BY e."createdAt" DESC LIMIT 5;'
+docker compose exec -T postgres psql -U webhook -d webhook_delivery -c 'SELECT d."status", d."enqueuedAt", e."status" AS endpoint_status FROM "Delivery" d JOIN "Endpoint" e ON e."id" = d."endpointId" ORDER BY d."createdAt" DESC LIMIT 10;'
+```
+
+Expect `enqueuedAt` to be empty/NULL for ingests, `status = PENDING`, and paused rows for disabled endpoints. No BullMQ job exists yet until the worker phase's outbox dispatcher runs.
 
 ## Prerequisites
 
@@ -278,14 +405,14 @@ Open [http://localhost:3000](http://localhost:3000). `/` is the landing page; `/
 | `SWEEPER_BATCH_SIZE` | `100` | ignored | yes | Keyset page size. |
 | `WORKER_CONCURRENCY` | `10` | ignored | yes | Delivery concurrency (worker phase). |
 | `WORKER_HEALTH_PORT` | `3001` | ignored | yes | Worker health port (worker phase). |
-| `AWS_REGION`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | unset | no | yes later | Phase 6 private S3 payload/archive storage. |
+| `AWS_REGION`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | unset | no | yes later | Phase 7 private S3 payload/archive storage; Phase 3 stores payloads inline. |
 
 ## API response conventions
 
-- Success responses return JSON objects such as `{ apiKeys }`, `{ apiKey, secret }`, `{ endpoints }`, `{ endpoint }`, or `{ endpoint, signingSecret, secretId, overlapUntil }`.
+- Success responses return JSON objects such as `{ apiKeys }`, `{ apiKey, secret }`, `{ endpoints }`, `{ endpoint }`, `{ endpoint, signingSecret, secretId, overlapUntil }`, or `{ event }` (ingestion, `202`; replay adds `Idempotent-Replayed: true`).
 - Errors always use `{ "error": { "code": "...", "message": "..." } }`.
-- `400` invalid JSON, `401` unauthenticated, `403` demo read-only, `404` missing or cross-tenant resource, `409` conflict (revoked API key), `413` oversized management body, `422` validation error, `500` unexpected error with no internals leaked.
-- Management JSON bodies are limited to 16 KiB.
+- `400` invalid JSON, `401` unauthenticated/invalid API key, `403` demo read-only or invalid Origin, `404` missing or cross-tenant resource, `409` conflict (revoked API key or idempotency body mismatch), `413` oversized body (management 16 KiB, event ingestion 256 KiB), `422` validation error, `500` unexpected error with no internals leaked.
+- Management JSON bodies are limited to 16 KiB; event ingestion bodies are limited to 256 KiB raw bytes.
 
 ## Scripts
 
@@ -313,15 +440,19 @@ Jest runs through `node --experimental-vm-modules node_modules/jest/bin/jest.js`
 
 The initial migration also enforces: one current secret per endpoint, one `OPEN` dead letter per delivery, payload source/size checks (1 byte–256 KiB), non-negative failures/latency, positive run/attempt numbers, and valid HTTP status ranges.
 
+Phase 3 adds **no new migration**. `POST /api/events` uses the existing `Event` columns (`type`, `idempotencyKey`, `requestHash`, `payload`, `payloadS3Key`, `payloadSize`), the unique `(userId, idempotencyKey)` index, and the payload check constraints. `payload` is the raw request body; `payloadS3Key` stays `NULL` until Phase 7.
+
 ## Outbox, retry, and sweeper behavior
 
 ### Postgres-first outbox flow
 
-1. Ingest transaction (later phase) commits `Event` + `Delivery` rows with `enqueuedAt = null` and `nextAttemptAt = now()`. Replay and re-enable also leave/reset `enqueuedAt = null`.
-2. The **web app stops there**. It returns success without any Redis or worker call.
+1. Ingest transaction (`POST /api/events`, Phase 3) commits `Event` + `Delivery` rows with `enqueuedAt = null` and `nextAttemptAt = now()` in one transaction. Replay and re-enable also leave/reset `enqueuedAt = null`.
+2. The **web app stops there**. It returns `202` without any Redis or worker call.
 3. The worker's outbox dispatcher (worker phase) polls about once per second for due `PENDING` deliveries with `enqueuedAt IS NULL`, an `ACTIVE` endpoint, and a non-demo owner. It adds each with its deterministic job ID and marks `enqueuedAt` after a successful add. A failed add remains null and is retried on the next tick.
 4. The worker's sweeper (core in `src/worker/sweeper.ts`; periodic leader-locked runner later) scans overdue rows (`nextAttemptAt <= now - grace`). Missing jobs are added with the same deterministic ID; retained `completed`/`failed` jobs are removed and re-added; all other states are skipped.
 5. Disabled endpoints and demo rows are skipped. Pausing keeps pending rows intact; re-enabling resets `enqueuedAt = null` so the dispatcher resumes them.
+
+**Worker-phase shared helper requirement (recorded now):** when the outbox dispatcher is implemented, it and the sweeper MUST share one helper for the remove-then-add rule — look up the deterministic job ID; missing → add; retained `completed`/`failed` → remove then add; `waiting`/`delayed`/`active`/`waiting-children` → skip. The current implementation lives in `src/worker/sweeper.ts` (`ensureDeliveryJob` inside `sweepOverdueDeliveries`); extract it into a shared worker module when adding the dispatcher instead of duplicating the logic. This note is also recorded in `docs/deployment-connectivity.md` and the `src/worker/sweeper.ts` comment.
 
 Deterministic job ID:
 
@@ -354,8 +485,8 @@ It rejects empty IDs, IDs containing `:`, and non-positive/non-integer run numbe
 
 ```bash
 npm run test:unit        # 87 tests: job ID, backoff, env, crypto, webhook URL, RTL homepage
-npm run test:integration # 16 tests: sweeper, seed, API keys, endpoints, OAuth routes
-npm test                 # 103 tests across 11 suites
+npm run test:integration # 26 tests: sweeper, seed, API keys, endpoints, auth linking/Origin, event ingestion
+npm test                 # 113 tests across 12 suites
 ```
 
 Integration tests require PostgreSQL and Redis from Docker Compose and a valid `.env` (including the Phase 2 secrets). They use real Prisma/PostgreSQL, real Redis/BullMQ in the sweeper tests, and unique test users that are cleaned up after each test:
@@ -364,7 +495,8 @@ Integration tests require PostgreSQL and Redis from Docker Compose and a valid `
 - `tests/integration/seed.test.ts` — demo seed idempotency and counts.
 - `tests/integration/api-keys.test.ts` — show-once secret, hash/prefix storage, authentication/`lastUsedAt`, revocation, validation, cross-tenant 404, demo read-only.
 - `tests/integration/endpoints.test.ts` — encrypted current secret, tenant isolation, URL validation and loopback rules, update/disable/enable with outbox reset, rotation overlap 24h and 0h, demo read-only.
-- `tests/integration/auth.test.ts` — Better Auth Prisma adapter init, anonymous session null, GitHub/Google OAuth redirect construction, Next route handler, API 401 guard.
+- `tests/integration/auth.test.ts` — Better Auth Prisma adapter init, anonymous session null, GitHub/Google OAuth redirect construction, Next route handler, API 401 guard; verified-email implicit account linking, provider-unverified and local-unverified rejection; foreign-Origin `403` on `/api/auth/sign-out` and management `POST` with allowed `APP_URL` origin succeeding.
+- `tests/integration/events.test.ts` — `POST /api/events` API-key auth (missing/revoked/demo), Zod validation, 256 KiB boundary (`413` over limit, exact limit stored inline), `202` + replay/idempotency conflict, concurrent-request race (real PostgreSQL unique index), transactional fan-out to active/disabled/auto-disabled endpoints with `enqueuedAt = null`, tenant isolation, and zero-endpoint acceptance.
 
 ## Verification checklist
 
@@ -386,8 +518,8 @@ Expected results:
 
 - `npm ci` completes without peer dependency warnings.
 - Both migrations are applied or up to date; both seed runs print identical summaries.
-- ESLint, TypeScript, and production build exit 0. Build route table includes `/`, `/sign-in`, `/dashboard`, `/dashboard/endpoints`, `/dashboard/api-keys`, `/api/auth/[...all]`, `/api/api-keys` (+ revoke), and `/api/endpoints` (+ id, disable, enable, secrets/rotate).
-- All 103 tests across 11 suites pass.
+- ESLint, TypeScript, and production build exit 0. Build route table includes `/`, `/sign-in`, `/dashboard`, `/dashboard/endpoints`, `/dashboard/api-keys`, `/api/auth/[...all]`, `/api/api-keys` (+ revoke), `/api/endpoints` (+ id, disable, enable, secrets/rotate), and `/api/events`.
+- All 113 tests across 12 suites pass.
 - `npm audit --omit=dev` reports `found 0 vulnerabilities`.
 - Next.js web output does not import `ioredis`/`bullmq` or read `REDIS_URL`.
 
@@ -397,7 +529,7 @@ Production plan:
 
 - **Vercel** — Next.js web app pinned to `iad1` (Washington, D.C.); PostgreSQL-only.
 - **Railway Hobby** — PostgreSQL 18, Redis 8, and the separate worker in Railway US East, ideally one project/environment so private `.railway.internal` DNS works.
-- **AWS S3** — private `us-east-1` bucket for large payloads and DLQ archives (later phase).
+- **AWS S3** — private `us-east-1` bucket for large payloads and DLQ archives (Phase 7; Phase 3 stores payloads inline).
 
 Critical rules:
 
@@ -422,6 +554,6 @@ Full topology, TLS, credentials, connection budgets, Redis configuration, outbox
 
 ## Phase boundary
 
-Phase 2 ends here. Implemented: Better Auth OAuth, session-protected dashboard, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing secrets with rotation overlap, outbox column/migration, Redis-free web boundary.
+Phase 3 ends here. Implemented across Phases 1–3: Better Auth OAuth with verified-email account linking and Origin checks, session-protected dashboard, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing secrets with rotation overlap, PostgreSQL outbox column/migration, Redis-free web boundary, and `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB limit, tenant-scoped idempotency including concurrent races, transactional fan-out to all tenant endpoints, and inline payload storage until Phase 7.
 
-Not yet implemented: `POST /api/events` ingestion, S3 payload offload, worker outbox dispatcher runner (about 1s), BullMQ delivery worker, HMAC signing/send-time SSRF pinning, retry scheduling, dead-letter creation/replay, automatic 5-failure auto-disable transition, periodic leader-locked sweeper runner, demo receiver, metrics endpoints, k6 load tests.
+Not yet implemented: S3 payload offload (Phase 7), worker outbox dispatcher runner (about 1s), BullMQ delivery worker, HMAC signing/send-time SSRF pinning, retry scheduling, dead-letter creation/replay, automatic 5-failure auto-disable transition, periodic leader-locked sweeper runner, demo receiver, metrics endpoints, k6 load tests. Recorded for the worker phase: the outbox dispatcher and sweeper share one remove-completed/failed-then-add job helper.

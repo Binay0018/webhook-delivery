@@ -2,7 +2,7 @@
 
 This is the secure connectivity reference for production deployment. It covers TLS, credentials, connection limits, region matching, and the boundary between the Vercel web app and the Railway worker/PostgreSQL/Redis services.
 
-> **Implementation status:** Phase 2 implements OAuth, API keys, endpoints, signing-secret rotation, and the `Delivery.enqueuedAt` outbox column. The worker outbox dispatcher (~1s poll), periodic sweeper runner, delivery worker, ingestion API, demo receiver, and S3 integration arrive in later phases. The connectivity decisions below are fixed now so every later phase matches the plan.
+> **Implementation status:** Phase 2 implements OAuth, API keys, endpoints, signing-secret rotation, and the `Delivery.enqueuedAt` outbox column. Phase 3 implements `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB raw-body limit, tenant-scoped idempotency including concurrent races, and transactionally fanned-out `PENDING` deliveries with `enqueuedAt = NULL`; payloads are stored inline in PostgreSQL. The worker outbox dispatcher (~1s poll), periodic sweeper runner, delivery worker, demo receiver, and S3 integration arrive in later phases. S3 payload offload above 32 KiB is deferred to **Phase 7**. The connectivity decisions below are fixed now so every later phase matches the plan.
 
 ## Why there is no web-to-worker bridge
 
@@ -22,7 +22,7 @@ Instead, **Vercel writes PostgreSQL only**. The committed `Delivery` row itself 
                       │  Next.js web app / serverless functions       │
                       │  - OAuth + sessions (Better Auth)             │
                       │  - dashboard, API keys, endpoints             │
-                      │  - future ingestion API + demo receiver       │
+                      │  - event ingestion API + future demo receiver │
                       │  PostgreSQL only — NO Redis client            │
                       └───────────────────────┬───────────────────────┘
                                               │ public TLS PostgreSQL
@@ -53,6 +53,7 @@ Instead, **Vercel writes PostgreSQL only**. The committed `Delivery` row itself 
                     │                    ┌─────────────────────────────┐
                     └───────────────────▶│  AWS S3 (private, us-east-1)│
                                          │  large payloads / DLQ archive│
+                                         │  (Phase 7; Phase 3 inline)   │
                                          └─────────────────────────────┘
 ```
 
@@ -106,7 +107,7 @@ Endpoint.status = ACTIVE
 User.isDemo = false
 ```
 
-- **Ingest** (Phase 3): transaction inserts `Event` and fan-out `Delivery` rows with `enqueuedAt = NULL`, then returns `202`. Duplicate idempotency handling returns the existing event without creating new deliveries.
+- **Ingest** (`POST /api/events`, Phase 3, implemented): after API-key auth, Idempotency-Key/Zod validation, and the 256 KiB raw-body check, one transaction inserts `Event` and fans out `Delivery` rows for **all** tenant endpoints (including `DISABLED` and `AUTO_DISABLED`, whose rows stay paused because they are not `ACTIVE`) with `enqueuedAt = NULL`, `status = PENDING`, and `nextAttemptAt = now`. The raw request body is stored byte-for-byte inline in `Event.payload` (`payloadS3Key = NULL` until Phase 7), and `requestHash` is SHA-256 of the raw bytes. Success is `202`. The unique `(userId, idempotencyKey)` index arbitrates concurrent requests: a same-hash duplicate returns the existing event + `Idempotent-Replayed: true` without creating new deliveries; a different hash returns `409`.
 - **Replay** (later phase): creates/rearms pending delivery rows with `enqueuedAt = NULL` for `ACTIVE` endpoints.
 - **Re-enable** (Phase 2, implemented): one transaction sets the endpoint to `ACTIVE`, resets `consecutiveFailures` and disabled metadata, and executes `Delivery.updateMany({ status: PENDING, endpointId }, { enqueuedAt: null })`.
 - The web app makes **no Redis call and no call to the worker**. Once the transaction commits, the request is done.
@@ -135,9 +136,11 @@ The **outbox dispatcher** runs inside the Railway worker (implementation in the 
 2. Enqueue each row into BullMQ using its deterministic job ID:
    - `delivery-<deliveryId>-run-<runNumber>` (no `:` allowed).
 3. After BullMQ accepts the add, set `enqueuedAt = now()` on that delivery row. If the add fails, leave `enqueuedAt = NULL` so the next tick retries. The database row remains the source of truth.
-4. Duplicate adds with the same job ID are idempotent because BullMQ ignores an existing job with the same ID. If a stale terminal job with that ID is retained, the sweeper removes and re-adds it after the grace period.
+4. Duplicate adds with the same job ID are idempotent because BullMQ ignores an existing job with the same ID. If a stale terminal job with that ID is retained, the dispatcher must remove it and re-add it; this is the same rule the sweeper applies.
 
 Disabled and auto-disabled endpoints are excluded, so their pending rows stay paused and untouched. Re-enabling resets `enqueuedAt = NULL`, and the next dispatcher tick resumes them without the web app touching Redis.
+
+**Recorded for the worker phase — shared job helper:** the outbox dispatcher and sweeper MUST use one shared `ensureDeliveryJob`-style helper rather than duplicating remove-then-add logic. Rule: deterministic ID missing → add; retained job state `completed`/`failed` → remove, then add the same ID (handling an auto-removal race); `waiting`/`delayed`/`active`/`waiting-children` → skip. The existing implementation is `ensureDeliveryJob` in `src/worker/sweeper.ts`; extract it to a shared worker module when building the dispatcher. This is also recorded in `README.md` and in the `src/worker/sweeper.ts` comment.
 
 ### Sweeper (lost-job recovery)
 
@@ -147,7 +150,7 @@ The sweeper core already exists in `src/worker/sweeper.ts`; the periodic leader-
 - Default grace: 60s. Only rows with `nextAttemptAt <= now - grace` are considered.
 - Same filters as dispatch: `PENDING`, non-demo, endpoint `ACTIVE`. Keyset scan ordered by `(nextAttemptAt, id)`, batch size 100.
 - If no job exists with the deterministic ID: add it with the same ID.
-- If the retained job state is `completed` or `failed`: remove it, then add the same ID.
+- If the retained job state is `completed` or `failed`: remove it, then add the same ID (shared helper with the dispatcher).
 - If the state is `waiting`, `delayed`, `active`, or `waiting-children`: skip.
 - Job retention is bounded (`removeOnComplete` 1000, `removeOnFail` 5000) only as a memory safeguard; PostgreSQL remains authoritative.
 
@@ -197,7 +200,7 @@ Web/Vercel must not have `REDIS_URL` set. The web environment parser ignores it 
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
 | `DELIVERY_*`, `SWEEPER_*`, `WORKER_*` | ignored | set | Retry/sweeper/worker tuning. |
-| `AWS_REGION`, `S3_BUCKET` | not needed | set | S3 later phase; prefer IAM role over static keys. |
+| `AWS_REGION`, `S3_BUCKET` | not needed | set in Phase 7 | Phase 3 stores payloads inline; later S3 offload uses IAM role over static keys. |
 
 Removed from the design: `INTERNAL_ENQUEUE_SECRET` (the HTTPS bridge no longer exists) and any Vercel Redis variables.
 
@@ -208,10 +211,12 @@ Credential handling rules:
 - Rotate `BETTER_AUTH_SECRET` by invalidating sessions; rotating `ENCRYPTION_KEY` requires re-encrypting `EndpointSecret` ciphertexts in a planned migration because the key is not stored alongside the data.
 - API keys are shown once and stored as SHA-256 hashes; signing secrets are encrypted AES-256-GCM and never returned after creation/rotation.
 
-## 7. S3 (later phase)
+## 7. S3 (Phase 7; Phase 3 stores payloads inline)
+
+Phase 3 keeps every accepted payload (up to the 256 KiB request cap) inline in `Event.payload` with `payloadS3Key = NULL`; no S3 client or AWS env var is used by the web app yet. The connectivity plan for Phase 7 is unchanged:
 
 - Private bucket, Block Public Access enabled, SSE enabled.
-- Store payloads above 32 KiB and dead-letter archives under request-owned unique keys.
+- In Phase 7, move payloads above 32 KiB and dead-letter archives to S3 under request-owned unique keys; keep raw-body signing byte-for-byte compatible.
 - Use an IAM role/policy scoped to the bucket; avoid static keys where possible.
 - If a payload upload fails after the database transaction failed/rolled back, delete the losing object best-effort.
 
@@ -221,8 +226,9 @@ Credential handling rules:
 2. `GET https://<app>/api/endpoints` without a session returns `401`.
 3. OAuth callback URLs in GitHub/Google point at `https://<app>/api/auth/callback/{github,google}`.
 4. Sign in, create an endpoint, and verify a new `Endpoint` and encrypted `EndpointSecret` row exist in PostgreSQL.
-5. Confirm Vercel environment variables contain no `REDIS_URL` and no bridge secret.
-6. After the worker phase: create a pending delivery with `enqueuedAt = NULL`, confirm the outbox dispatcher sets `enqueuedAt` and adds the BullMQ job within about 1–2 seconds, and confirm killing Redis/worker state is repaired by the sweeper.
+5. Create an API key and `POST /api/events` with `Authorization: Bearer whk_...` and `Idempotency-Key`; expect `202`, verify the `Event` row has inline `payload`, `payloadS3Key IS NULL`, and `Delivery` rows exist for all tenant endpoints with `status = 'PENDING'` and `enqueuedAt IS NULL`. Retrying the same key/body returns `202` with `Idempotent-Replayed: true`; a different body returns `409`.
+6. Confirm Vercel environment variables contain no `REDIS_URL` and no bridge secret.
+7. After the worker phase: create a pending delivery with `enqueuedAt = NULL`, confirm the outbox dispatcher sets `enqueuedAt` and adds the BullMQ job within about 1–2 seconds, and confirm killing Redis/worker state is repaired by the sweeper.
 
 ## 9. Residual risks and mitigations
 
@@ -234,6 +240,7 @@ Credential handling rules:
 | Dispatcher polling load | Partial index on only un-enqueued pending rows, bounded batch, keyset pagination. |
 | Worker crash mid-attempt | Row stays `PENDING`; BullMQ stalled-job recovery plus sweeper deterministic-ID repair re-enqueue. |
 | Redis data loss | `noeviction`, AOF everysec, persistent volume, password auth, private network, startup assertions; PostgreSQL can rebuild queue state for pending deliveries. |
+| Inline payload growth in PostgreSQL | Hard 256 KiB raw-body cap per event until Phase 7; Phase 7 moves payloads above 32 KiB to private S3. |
 | Signing secret exposure | AES-256-GCM encryption at rest, show-once plaintext, rotation with configurable overlap, no secret logging. |
 | DNS rebinding / SSRF | Creation-time URL checks are not sufficient; worker must resolve and vet every address at send time and pin the vetted lookup (no redirects, no proxy). |
 

@@ -27,8 +27,29 @@ export function createAuth({ prisma, env }: CreateAuthOptions) {
   return betterAuth({
     baseURL: env.APP_URL,
     secret: env.BETTER_AUTH_SECRET,
+    // Better Auth's built-in origin check validates non-GET auth endpoints
+    // (including sign-out and other session mutations) against this list.
     trustedOrigins: [env.APP_URL],
+    advanced: {
+      // Better Auth defaults origin checking off under NODE_ENV=test. Keep it
+      // enabled in every environment so production behavior is exercised by
+      // integration tests instead of silently diverging.
+      disableOriginCheck: false,
+    },
     database: prismaAdapter(prisma, { provider: "postgresql" }),
+    account: {
+      accountLinking: {
+        enabled: true,
+        // Deliberately do NOT add github/google to trustedProviders: a trusted
+        // provider can implicitly link even when its email_verified claim is
+        // false. With an empty list, both the incoming OAuth email and the
+        // existing local user row must be verified before implicit linking.
+        trustedProviders: [],
+        requireLocalEmailVerified: true,
+        allowDifferentEmails: false,
+        allowUnlinkingAll: false,
+      },
+    },
     socialProviders: {
       ...(env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET
         ? {

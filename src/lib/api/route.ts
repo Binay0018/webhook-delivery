@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuth } from "@/lib/auth";
 import { getPrisma } from "@/lib/db";
+import { getServerEnv } from "@/lib/env";
 import { AppError } from "@/lib/errors";
 
 export interface ApiUser {
@@ -11,11 +12,29 @@ export interface ApiUser {
 }
 
 const MAX_MANAGEMENT_BODY_BYTES = 16 * 1024;
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * CSRF defense in depth for session-authenticated API mutations. Better Auth
+ * checks Origin for its own auth endpoints via trustedOrigins; this applies the
+ * same APP_URL-origin rule to management routes (browsers send Origin on
+ * cross-origin and same-origin mutating fetches).
+ */
+export function assertTrustedOrigin(request: Request): void {
+  if (!MUTATING_METHODS.has(request.method.toUpperCase())) return;
+
+  const origin = request.headers.get("origin");
+  const trustedOrigin = new URL(getServerEnv().APP_URL).origin;
+  if (!origin || origin === "null" || origin !== trustedOrigin) {
+    throw new AppError(403, "invalid_origin", "Request origin is not allowed.");
+  }
+}
 
 /**
  * Wraps a management route handler with Better Auth session lookup, demo
- * read-only enforcement, and safe JSON error responses. All tenant-scoped
- * routes must still filter by user.id (cross-tenant IDs return 404).
+ * read-only enforcement, Origin validation for mutations, and safe JSON error
+ * responses. All tenant-scoped routes must still filter by user.id
+ * (cross-tenant IDs return 404).
  */
 export async function withApiAuth(
   request: Request,
@@ -37,6 +56,8 @@ export async function withApiAuth(
     if (user.isDemo) {
       throw new AppError(403, "demo_read_only", "Demo accounts are read-only.");
     }
+
+    assertTrustedOrigin(request);
 
     return await handler(user, request);
   } catch (error) {

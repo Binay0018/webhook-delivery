@@ -38,6 +38,11 @@ interface Candidate {
  * BullMQ ignores Queue.add() when a job with the same ID already exists, even
  * if that job is completed or failed and only retained for history. In that
  * case the stale job must be removed before the same ID can be re-added.
+ *
+ * Worker-phase note: when the outbox dispatcher is implemented, extract this
+ * into one shared helper used by BOTH the dispatcher and sweeper (missing ->
+ * add; completed/failed -> remove then add; other states -> skip). Do not
+ * duplicate this logic in the dispatcher.
  */
 async function ensureDeliveryJob(
   queue: Pick<Queue<DeliveryJobData>, "getJob" | "add">,
