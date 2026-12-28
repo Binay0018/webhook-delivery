@@ -6,10 +6,7 @@ import {
   type PrismaClient,
 } from "@/generated/prisma/client";
 import { buildDeliveryJobId } from "@/lib/delivery/job-id";
-import {
-  enqueueDeliveryJob,
-  type DeliveryJobData,
-} from "@/lib/queue/delivery-queue";
+import { enqueueDeliveryJob, type DeliveryJobData } from "@/worker/queue";
 
 export interface SweepOptions {
   prisma: PrismaClient;

@@ -22,10 +22,19 @@ function isBase64Encoded32ByteKey(value: string): boolean {
 const optionalSecret = (minimumLength = 1) =>
   z.preprocess(emptyToUndefined, z.string().min(minimumLength).optional());
 
+const redisUrlSchema = z
+  .string()
+  .refine(
+    (value) => hasProtocol(value, ["redis:", "rediss:"]),
+    "must be a redis:// or rediss:// connection URL",
+  );
+
 /**
  * Single source of truth for server-side environment configuration.
- * Defaults match the approved production values; tests, k6 and demos can
- * override retry timings without changing code.
+ *
+ * The Next.js web app (Vercel) is PostgreSQL-only and this schema does not even
+ * include REDIS_URL, so no Redis setting or client can leak into the Vercel
+ * runtime. Only the worker calls parseWorkerEnv(), which requires REDIS_URL.
  */
 export const envSchema = z
   .object({
@@ -45,12 +54,6 @@ export const envSchema = z
         "must be a postgresql:// connection URL",
       ),
     DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(50).default(5),
-    REDIS_URL: z
-      .string()
-      .refine(
-        (value) => hasProtocol(value, ["redis:", "rediss:"]),
-        "must be a redis:// or rediss:// connection URL",
-      ),
 
     DELIVERY_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(8),
     DELIVERY_BACKOFF_BASE_MS: z.coerce.number().int().min(1).max(86_400_000).default(30_000),
@@ -62,16 +65,20 @@ export const envSchema = z
     WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(10),
     WORKER_HEALTH_PORT: z.coerce.number().int().min(1).max(65_535).default(3001),
 
-    // Phase 2+ secrets are validated only when supplied.
-    ENCRYPTION_KEY: z.preprocess(
-      emptyToUndefined,
-      z
-        .string()
-        .refine(isBase64Encoded32ByteKey, "must be a base64-encoded 32-byte key")
-        .optional(),
-    ),
-    BETTER_AUTH_SECRET: optionalSecret(32),
-    INTERNAL_ENQUEUE_SECRET: optionalSecret(32),
+    // Required in Phase 2: Better Auth sessions and signing-secret encryption.
+    ENCRYPTION_KEY: z
+      .string()
+      .refine(isBase64Encoded32ByteKey, "must be a base64-encoded 32-byte key"),
+    BETTER_AUTH_SECRET: z.string().min(32, "must be at least 32 characters"),
+
+    // Loopback webhook targets are allowed only when this is true AND the
+    // process is not running in production.
+    ALLOW_LOCALHOST_WEBHOOKS: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((value) => value === "true"),
+    SIGNING_SECRET_OVERLAP_HOURS: z.coerce.number().int().min(0).max(720).default(24),
+
     GOOGLE_CLIENT_ID: optionalSecret(),
     GOOGLE_CLIENT_SECRET: optionalSecret(),
     GITHUB_CLIENT_ID: optionalSecret(),
@@ -97,9 +104,35 @@ export const envSchema = z
         message: "must use https:// in production",
       });
     }
+
+    if (env.NODE_ENV === "production" && env.ALLOW_LOCALHOST_WEBHOOKS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ALLOW_LOCALHOST_WEBHOOKS"],
+        message: "must be false in production",
+      });
+    }
+
+    if (Boolean(env.GOOGLE_CLIENT_ID) !== Boolean(env.GOOGLE_CLIENT_SECRET)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [env.GOOGLE_CLIENT_ID ? "GOOGLE_CLIENT_SECRET" : "GOOGLE_CLIENT_ID"],
+        message: "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together",
+      });
+    }
+
+    if (Boolean(env.GITHUB_CLIENT_ID) !== Boolean(env.GITHUB_CLIENT_SECRET)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [env.GITHUB_CLIENT_ID ? "GITHUB_CLIENT_SECRET" : "GITHUB_CLIENT_ID"],
+        message: "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be set together",
+      });
+    }
   });
 
 export type ServerEnv = z.infer<typeof envSchema>;
+
+export type WorkerEnv = ServerEnv & { REDIS_URL: string };
 
 /**
  * Pure parser used by tests and by getServerEnv(). Throws one readable error
@@ -118,9 +151,27 @@ export function parseEnv(raw: Record<string, string | undefined> = process.env):
   return result.data;
 }
 
+/**
+ * Worker-only parser. The worker is the only process that may talk to Redis.
+ */
+export function parseWorkerEnv(
+  raw: Record<string, string | undefined> = process.env,
+): WorkerEnv {
+  const redisResult = redisUrlSchema.safeParse(raw.REDIS_URL);
+  if (!redisResult.success) {
+    const reason =
+      raw.REDIS_URL === undefined || raw.REDIS_URL === ""
+        ? "required for worker processes"
+        : "must be a redis:// or rediss:// connection URL";
+    throw new Error(`Invalid environment configuration: REDIS_URL: ${reason}`);
+  }
+  const env = parseEnv(raw);
+  return { ...env, REDIS_URL: redisResult.data };
+}
+
 let cachedEnv: ServerEnv | undefined;
 
-/** Server-only cached configuration. Import this from route handlers/worker. */
+/** Server-only cached configuration. Import this from route handlers/pages. */
 export function getServerEnv(): ServerEnv {
   cachedEnv ??= parseEnv(process.env);
   return cachedEnv;

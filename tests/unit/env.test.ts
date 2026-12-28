@@ -1,18 +1,22 @@
 import { describe, expect, test } from "@jest/globals";
-import { parseEnv } from "@/lib/env";
+import { parseEnv, parseWorkerEnv } from "@/lib/env";
+
+const VALID_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
 
 const MINIMAL_ENV: Record<string, string | undefined> = {
   DATABASE_URL: "postgresql://webhook:webhook@localhost:5432/webhook_delivery?schema=public",
-  REDIS_URL: "redis://default:webhook-redis-dev@localhost:6379",
+  ENCRYPTION_KEY: VALID_ENCRYPTION_KEY,
+  BETTER_AUTH_SECRET: "a".repeat(32),
 };
 
-describe("parseEnv", () => {
-  test("applies the approved delivery defaults", () => {
+describe("parseEnv (web/API)", () => {
+  test("applies approved defaults and has no Redis setting in the web schema", () => {
     const env = parseEnv(MINIMAL_ENV);
 
     expect(env.NODE_ENV).toBe("development");
     expect(env.APP_URL).toBe("http://localhost:3000");
     expect(env.DATABASE_POOL_MAX).toBe(5);
+    expect("REDIS_URL" in env).toBe(false);
     expect(env.DELIVERY_MAX_ATTEMPTS).toBe(8);
     expect(env.DELIVERY_BACKOFF_BASE_MS).toBe(30_000);
     expect(env.DELIVERY_BACKOFF_CAP_MS).toBe(3_600_000);
@@ -20,6 +24,8 @@ describe("parseEnv", () => {
     expect(env.SWEEPER_STALENESS_GRACE_MS).toBe(60_000);
     expect(env.SWEEPER_BATCH_SIZE).toBe(100);
     expect(env.WORKER_CONCURRENCY).toBe(10);
+    expect(env.ALLOW_LOCALHOST_WEBHOOKS).toBe(false);
+    expect(env.SIGNING_SECRET_OVERLAP_HOURS).toBe(24);
   });
 
   test("accepts short retry overrides for tests, k6 and demos", () => {
@@ -67,25 +73,28 @@ describe("parseEnv", () => {
     ["DELIVERY_BACKOFF_BASE_MS", "-5"],
     ["SWEEPER_BATCH_SIZE", "0"],
     ["SWEEPER_STALENESS_GRACE_MS", "-1"],
+    ["SIGNING_SECRET_OVERLAP_HOURS", "-1"],
+    ["SIGNING_SECRET_OVERLAP_HOURS", "2.5"],
   ])("rejects invalid %s=%p", (key, value) => {
     expect(() => parseEnv({ ...MINIMAL_ENV, [key]: value })).toThrow(
       new RegExp(key),
     );
   });
 
-  test("rejects non-PostgreSQL database URLs and non-Redis queue URLs", () => {
+  test("accepts a zero-hour signing-secret overlap", () => {
+    const env = parseEnv({ ...MINIMAL_ENV, SIGNING_SECRET_OVERLAP_HOURS: "0" });
+    expect(env.SIGNING_SECRET_OVERLAP_HOURS).toBe(0);
+  });
+
+  test("rejects non-PostgreSQL database URLs", () => {
     expect(() => parseEnv({ ...MINIMAL_ENV, DATABASE_URL: "mysql://localhost/db" })).toThrow(
       /DATABASE_URL/,
     );
-    expect(() => parseEnv({ ...MINIMAL_ENV, REDIS_URL: "http://localhost:6379" })).toThrow(
-      /REDIS_URL/,
-    );
   });
 
-  test("accepts TLS rediss:// URLs", () => {
-    const env = parseEnv({ ...MINIMAL_ENV, REDIS_URL: "rediss://default:secret@redis.example.com:6379" });
-
-    expect(env.REDIS_URL.startsWith("rediss://")).toBe(true);
+  test("ignores a REDIS_URL value in the web parser (worker-only setting)", () => {
+    const env = parseEnv({ ...MINIMAL_ENV, REDIS_URL: "not-a-redis-url" });
+    expect("REDIS_URL" in env).toBe(false);
   });
 
   test("requires https APP_URL in production", () => {
@@ -101,40 +110,82 @@ describe("parseEnv", () => {
     expect(env.APP_URL).toBe("https://webhooks.example.com");
   });
 
-  test("treats empty optional secrets as absent and validates supplied keys", () => {
-    const env = parseEnv({
-      ...MINIMAL_ENV,
-      ENCRYPTION_KEY: "",
-      BETTER_AUTH_SECRET: "",
-      INTERNAL_ENQUEUE_SECRET: "",
-    });
+  test("allows localhost webhooks only outside production", () => {
+    const dev = parseEnv({ ...MINIMAL_ENV, ALLOW_LOCALHOST_WEBHOOKS: "true" });
+    expect(dev.ALLOW_LOCALHOST_WEBHOOKS).toBe(true);
 
-    expect(env.ENCRYPTION_KEY).toBeUndefined();
-    expect(env.BETTER_AUTH_SECRET).toBeUndefined();
-    expect(env.INTERNAL_ENQUEUE_SECRET).toBeUndefined();
-
-    const validKey = Buffer.alloc(32, 7).toString("base64");
-    const withSecrets = parseEnv({
-      ...MINIMAL_ENV,
-      ENCRYPTION_KEY: validKey,
-      BETTER_AUTH_SECRET: "a".repeat(32),
-      INTERNAL_ENQUEUE_SECRET: "b".repeat(32),
-    });
-
-    expect(withSecrets.ENCRYPTION_KEY).toBe(validKey);
-    expect(withSecrets.BETTER_AUTH_SECRET).toHaveLength(32);
-    expect(withSecrets.INTERNAL_ENQUEUE_SECRET).toHaveLength(32);
+    expect(() =>
+      parseEnv({
+        ...MINIMAL_ENV,
+        NODE_ENV: "production",
+        APP_URL: "https://webhooks.example.com",
+        ALLOW_LOCALHOST_WEBHOOKS: "true",
+      }),
+    ).toThrow(/ALLOW_LOCALHOST_WEBHOOKS.*false in production/);
   });
 
-  test("rejects malformed encryption keys and short secrets", () => {
-    expect(() =>
-      parseEnv({ ...MINIMAL_ENV, ENCRYPTION_KEY: Buffer.alloc(16).toString("base64") }),
-    ).toThrow(/ENCRYPTION_KEY/);
+  test("validates secrets: required Phase 2 keys, no internal enqueue secret", () => {
+    expect(() => parseEnv({ DATABASE_URL: MINIMAL_ENV.DATABASE_URL })).toThrow(
+      /ENCRYPTION_KEY/,
+    );
     expect(() =>
       parseEnv({ ...MINIMAL_ENV, BETTER_AUTH_SECRET: "too-short" }),
     ).toThrow(/BETTER_AUTH_SECRET/);
     expect(() =>
-      parseEnv({ ...MINIMAL_ENV, INTERNAL_ENQUEUE_SECRET: "too-short" }),
-    ).toThrow(/INTERNAL_ENQUEUE_SECRET/);
+      parseEnv({ ...MINIMAL_ENV, ENCRYPTION_KEY: Buffer.alloc(16).toString("base64") }),
+    ).toThrow(/ENCRYPTION_KEY/);
+    expect(() =>
+      parseEnv({ ...MINIMAL_ENV, ENCRYPTION_KEY: "" }),
+    ).toThrow(/ENCRYPTION_KEY/);
+
+    const env = parseEnv(MINIMAL_ENV);
+    expect(env.ENCRYPTION_KEY).toBe(VALID_ENCRYPTION_KEY);
+    expect(env.BETTER_AUTH_SECRET).toHaveLength(32);
+    expect("INTERNAL_ENQUEUE_SECRET" in env).toBe(false);
+  });
+
+  test("requires OAuth client id and secret to be paired", () => {
+    expect(() =>
+      parseEnv({ ...MINIMAL_ENV, GOOGLE_CLIENT_ID: "only-id" }),
+    ).toThrow(/GOOGLE_CLIENT_SECRET/);
+    expect(() =>
+      parseEnv({ ...MINIMAL_ENV, GITHUB_CLIENT_SECRET: "only-secret" }),
+    ).toThrow(/GITHUB_CLIENT_ID/);
+
+    const env = parseEnv({
+      ...MINIMAL_ENV,
+      GOOGLE_CLIENT_ID: "google-id",
+      GOOGLE_CLIENT_SECRET: "google-secret",
+      GITHUB_CLIENT_ID: "github-id",
+      GITHUB_CLIENT_SECRET: "github-secret",
+    });
+    expect(env.GOOGLE_CLIENT_ID).toBe("google-id");
+    expect(env.GITHUB_CLIENT_SECRET).toBe("github-secret");
+  });
+});
+
+describe("parseWorkerEnv", () => {
+  test("requires REDIS_URL for the worker process", () => {
+    expect(() => parseWorkerEnv(MINIMAL_ENV)).toThrow(/REDIS_URL.*required for worker/);
+  });
+
+  test("rejects a malformed REDIS_URL in the worker parser", () => {
+    expect(() =>
+      parseWorkerEnv({ ...MINIMAL_ENV, REDIS_URL: "http://localhost:6379" }),
+    ).toThrow(/REDIS_URL/);
+  });
+
+  test("accepts valid redis:// and TLS rediss:// worker URLs", () => {
+    const plain = parseWorkerEnv({
+      ...MINIMAL_ENV,
+      REDIS_URL: "redis://default:secret@redis.railway.internal:6379",
+    });
+    expect(plain.REDIS_URL).toBe("redis://default:secret@redis.railway.internal:6379");
+
+    const tls = parseWorkerEnv({
+      ...MINIMAL_ENV,
+      REDIS_URL: "rediss://default:secret@redis.example.com:6380",
+    });
+    expect(tls.REDIS_URL.startsWith("rediss://")).toBe(true);
   });
 });

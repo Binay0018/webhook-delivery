@@ -1,288 +1,246 @@
 # Deployment Connectivity: Vercel + Railway + S3
 
-This document is the secure connectivity reference for production deployment. It covers TLS, credentials, connection limits, region matching, and the boundary between the Vercel web app and the Railway worker/PostgreSQL/Redis services.
+This is the secure connectivity reference for production deployment. It covers TLS, credentials, connection limits, region matching, and the boundary between the Vercel web app and the Railway worker/PostgreSQL/Redis services.
 
-> **Implementation status:** Phase 1 documents this target topology and includes the local Docker Compose equivalents, environment schema, and Redis/PostgreSQL helpers. The worker process, authenticated enqueue bridge, HTTP API, and S3 integration are implemented in later phases. The decisions below are locked now so the Phase 2+ code matches the deployment plan.
+> **Implementation status:** Phase 2 implements OAuth, API keys, endpoints, signing-secret rotation, and the `Delivery.enqueuedAt` outbox column. The worker outbox dispatcher (~1s poll), periodic sweeper runner, delivery worker, ingestion API, demo receiver, and S3 integration arrive in later phases. The connectivity decisions below are fixed now so every later phase matches the plan.
+
+## Why there is no web-to-worker bridge
+
+Earlier drafts used an HTTPS internal enqueue endpoint from Vercel to the worker so the web app could add jobs to Redis. That bridge has been **removed from the design**:
+
+- It gave Vercel a second network dependency and an internal shared secret.
+- A failure between the PostgreSQL commit and the bridge call lost the queue notification.
+- It required either exposing the worker or adding a private overlay between Vercel and Railway.
+
+Instead, **Vercel writes PostgreSQL only**. The committed `Delivery` row itself is the queue notification. The worker owns Redis exclusively and reads new work from PostgreSQL.
 
 ## Target topology
 
 ```text
-                 ┌──────────────────────────────────────────────┐
-                 │              Vercel (iad1)                   │
-                 │  Next.js web app / serverless functions      │
-                 │  - OAuth, dashboard, POST /api/events        │
-                 │  - demo receiver                             │
-                 └───────┬──────────────────────────────┬───────┘
-                         │                              │
-        Public Postgres  │ TLS (sslmode=require)        │ HTTPS + Bearer secret
-        endpoint         │                              │ (internal enqueue bridge)
-                         ▼                              ▼
-┌──────────────────────────────────────┐   ┌─────────────────────────────────────┐
-│ Railway PostgreSQL 18 (US East)      │   │ Railway worker service (US East)    │
-│ public TCP proxy + TLS               │◀──│ - long-running BullMQ Worker        │
-│                                      │   │ - sweeper runner                    │
-│ private: postgres.railway.internal   │   │ - enqueue bridge (HTTPS)            │
-└──────────────────────────────────────┘   │ - delivery retries / DLQ / disabling│
-                                           └──────┬──────────────────────┬───────┘
-                                                  │ private network      │ private network
-                                                  ▼                      ▼
-                                   ┌──────────────────────┐   ┌──────────────────────┐
-                                   │ Railway Redis 8.10.5 │   │ AWS S3 (us-east-1)   │
-                                   │ noeviction + AOF     │   │ private bucket       │
-                                   │ NO public TCP proxy  │   │ large payloads / DLQ │
-                                   └──────────────────────┘   └──────────────────────┘
+                      ┌───────────────────────────────────────────────┐
+                      │                Vercel (iad1)                  │
+                      │  Next.js web app / serverless functions       │
+                      │  - OAuth + sessions (Better Auth)             │
+                      │  - dashboard, API keys, endpoints             │
+                      │  - future ingestion API + demo receiver       │
+                      │  PostgreSQL only — NO Redis client            │
+                      └───────────────────────┬───────────────────────┘
+                                              │ public TLS PostgreSQL
+                                              │ sslmode=require, bounded pg pool
+                                              ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │                        Railway Hobby — US East                            │
+  │                                                                           │
+  │   ┌─────────────────────────────┐       ┌─────────────────────────────┐   │
+  │   │  PostgreSQL 18 (private)    │◀─────▶│  Separate worker service    │   │
+  │   │  source of truth            │       │  - outbox dispatcher (~1s)  │   │
+  │   │  Event, Delivery (outbox),  │       │  - sweeper + leader lock    │   │
+  │   │  endpoint secrets, keys     │       │  - BullMQ delivery worker   │   │
+  │   └─────────────▲───────────────┘       │  - HMAC signing, retries    │   │
+  │                 │ private               └──────────────┬──────────────┘   │
+  │                 │                                      │ private          │
+  │                 │                       ┌──────────────▼──────────────┐   │
+  │                 │                       │  Redis 8.10 (private)       │   │
+  │                 │                       │  BullMQ + leader lock       │   │
+  │                 │                       │  AOF, noeviction, password  │   │
+  │                 │                       └─────────────────────────────┘   │
+  └─────────────────┼─────────────────────────────────────────────────────────┘
+                    │                                     │
+                    │ private                             │ HTTPS outbound
+                    │                                     ▼
+                    │                          Customer webhook endpoints
+                    │
+                    │                    ┌─────────────────────────────┐
+                    └───────────────────▶│  AWS S3 (private, us-east-1)│
+                                         │  large payloads / DLQ archive│
+                                         └─────────────────────────────┘
 ```
 
-The key rule: **Redis is reachable only from inside the Railway project/environment.** Vercel talks to PostgreSQL over TLS and asks the worker to enqueue jobs over an authenticated HTTPS bridge.
+Solid lines are production traffic. The worker connects to S3 over the public AWS endpoint with an IAM role, or later via a VPC endpoint if the worker is placed in AWS. The key rule is that **no arrow exists from Vercel to Redis or the worker**.
 
-## Quick reference
+## 1. Regions and latency
 
-| Connection | Source | Destination | Transport / security | Credential holder |
-| --- | --- | --- | --- | --- |
-| Web → PostgreSQL | Vercel functions (`iad1`) | Railway Postgres public endpoint (US East) | `postgresql://...?sslmode=require` over public TLS, max pool 3 | Vercel env |
-| Worker → PostgreSQL | Railway worker (US East) | `postgres.railway.internal:5432` | Railway private network, pool 10 | Railway worker env |
-| Worker → Redis | Railway worker (US East) | `<redis-service>.railway.internal:6379` | Railway private network + Redis password; no public proxy | Railway worker env only |
-| Web → Redis | — | — | **Forbidden.** No private route and no TLS on Railway's default public Redis endpoint. | Never placed in Vercel env |
-| Web → Worker bridge | Vercel functions | `https://<worker-domain>/internal/enqueue` | HTTPS (Railway edge certificate) + `Authorization: Bearer INTERNAL_ENQUEUE_SECRET` | Vercel + Railway env |
-| Worker → S3 | Railway worker | Private S3 bucket, `us-east-1` | HTTPS AWS SDK v3; least-privilege IAM; Block Public Access | Railway worker env (or IAM role if available) |
+| Component | Region | Notes |
+| --- | --- | --- |
+| Vercel functions | `iad1` (Washington, D.C.) | Closest Vercel region to Railway US East. |
+| Railway project | US East | PostgreSQL, Redis, and worker in the same project/environment. |
+| Worker → PostgreSQL/Redis | Private (`*.railway.internal`) | Avoids public egress, internet jitter, and TLS termination hops. |
+| Vercel → PostgreSQL | Public TLS endpoint | Cross-provider traffic; requires `sslmode=require` (or stricter). |
+| S3 bucket | `us-east-1` | Private bucket, Block Public Access enabled. |
 
-## 1. Region matching
+Keep all Railway services in the same environment so private DNS (`postgres.railway.internal`, `redis.railway.internal`) resolves. Moving the worker to another region adds cross-region database round trips to every attempt and retry.
 
-Latency and private networking both depend on placement.
+## 2. Vercel → PostgreSQL
 
-- **Vercel:** pin production functions to **`iad1` (Washington, D.C., US East)**. This is Vercel's default region, but set it explicitly in the project settings (or a later `vercel.json`) so it cannot drift.
-- **Railway:** create the project and all services — PostgreSQL, Redis, and the worker — in Railway **US East (Virginia)**. Do not split the worker and databases across regions: `*.railway.internal` names resolve only inside the same Railway project/environment, and cross-region private traffic is not equivalent.
-- Keep preview environments on the same region. If preview deployments point at a production database, use a separate database or don't connect previews to production data.
-- Vercel functions and the Railway worker should sit in the same US East area so every database query avoids a cross-country round trip. Serverless functions are billed and limited by duration, so a per-query RTT increase matters under load.
+- Use Railway PostgreSQL's **public** connection URL on Vercel. Never use `*.railway.internal` from Vercel; it only resolves inside Railway.
+- Require TLS: append `sslmode=require` (or `verify-full` once a CA is pinned). Reject plaintext connections.
+- Vercel serverless functions can scale horizontally, so cap each process's pool. `DATABASE_POOL_MAX=3` is the default production value.
+- Use a dedicated runtime role with only the DML privileges the web app needs (`SELECT/INSERT/UPDATE/DELETE` on application tables). Migrations should run from CI or the worker release step using a separate migration role.
+- `src/lib/db.ts` creates one `pg` pool per process through `@prisma/adapter-pg`, bounded by `DATABASE_POOL_MAX`. Do not create ad-hoc clients per request.
 
-Verify the region in both dashboards before the first deploy. If Vercel uses multiple function regions, every region would have its own pool to the single US East database; avoid multi-region functions for Phase 1–2.
+### Vercel has no Redis dependency
 
-## 2. Vercel → Railway PostgreSQL
+- `src/lib/env.ts`'s web schema (`parseEnv`) does **not** include `REDIS_URL`.
+- Vercel environment variables must not include `REDIS_URL` or `REDIS_PASSWORD`. There is nothing in the web runtime to consume them.
+- `src/worker/redis.ts`, `queue.ts`, and `sweeper.ts` are worker-only modules and are never imported by `src/app` or `src/lib` web code.
+- Any future web health endpoint checks PostgreSQL only (`SELECT 1` or equivalent). It must **never** ping Redis.
+- The future demo receiver deduplicates using PostgreSQL uniqueness/state (for example, a unique key tied to the delivery/event/attempt or a transactional claim), not Redis. Redis is not assumed to be reachable from Vercel.
 
-### Which URL to use where
+## 3. PostgreSQL 18
 
-Railway exposes different variables depending on whether traffic starts inside or outside Railway:
+- Apply migrations with `prisma migrate deploy` in a release/CI step. Never use `migrate dev` in production.
+- Use Railway's private URL for the worker (`postgres.railway.internal`) and the public TLS URL only for Vercel and authorized operators.
+- Back up regularly (Railway Hobby automated backups are not a substitute for tested restores).
+- Keep `DATABASE_POOL_MAX=3` on Vercel and `10` on the worker unless Railway's connection limit requires lower values.
+- Never log `DATABASE_URL`, connection strings, SQL parameters containing secrets, or full webhook payloads.
 
-- **Vercel / external tools:** use Railway's **public** connection URL (`DATABASE_PUBLIC_URL` in Railway) and append `sslmode=require`. The public endpoint goes through Railway's TCP proxy to the database.
-- **Railway worker / Railway jobs:** use the **private** URL (`DATABASE_URL`, with host `postgres.railway.internal` or the actual service name plus `.railway.internal`). Private hostnames do not resolve from Vercel, CI, or your laptop.
+## 4. PostgreSQL outbox: Vercel → worker handoff
 
-The application expects its variable to be named `DATABASE_URL` in both environments. Set the value differently per environment:
+### Write path (web app)
 
-```bash
-# Vercel production/preview environment (example placeholders)
-DATABASE_URL="postgresql://app_runtime:<url-encoded-password>@<public-host>.proxy.rlwy.net:<port>/<db>?sslmode=require"
-DATABASE_POOL_MAX=3
-
-# Railway worker environment (private networking)
-DATABASE_URL="postgresql://app_runtime:<url-encoded-password>@postgres.railway.internal:5432/<db>?sslmode=require"
-DATABASE_POOL_MAX=10
-```
-
-Notes:
-
-- URL-encode special characters in the password. `@`, `:`, `/`, `#`, and `%` break URL parsing if left raw.
-- Append `sslmode=require` if Railway's generated public URL does not already include it. Without it, `pg` may negotiate no TLS.
-- Before the first migration, verify TLS from a trusted machine:
-
-```bash
-psql "postgresql://app_runtime:<password>@<public-host>.proxy.rlwy.net:<port>/<db>?sslmode=require" \
-  -c "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid();"
-```
-
-The result must be `t` (true).
-
-### TLS caveats and verification level
-
-- `sslmode=require` encrypts the connection and rejects plaintext, but with a self-signed certificate it **does not validate the server certificate chain or hostname**. That protects against passive eavesdropping on the network path; it is weaker than certificate-verified TLS against an active man-in-the-middle.
-- If Railway (or your database provider) gives you a CA certificate for the public endpoint, prefer `sslmode=verify-full` with `sslrootcert=<path-to-ca>` (or the equivalent `pg` TLS options) so the server identity is verified. Keep the CA certificate in a read-only secret file or bundle it through your deployment configuration.
-- Never use `sslmode=disable`, `allow`, or `prefer` for internet-facing production connections. Do not set `rejectUnauthorized: false` manually to "make TLS work."
-- `pg` 8.23.1 is the driver behind `@prisma/adapter-pg`; it reads TLS options from the connection string passed in `DATABASE_URL`. Keep the adapter configuration centralized in `src/lib/prisma-client.ts`.
-
-### Credentials and least privilege
-
-- Treat Railway's generated Postgres credentials as secrets. Store production values only in Vercel and Railway environment variables; never commit `.env`, paste them into logs, or expose them through `NEXT_PUBLIC_*`.
-- Use a dedicated **runtime role** for the web app and worker (typically `SELECT/INSERT/UPDATE/DELETE` on application tables, no schema ownership, no superuser). Keep a separate migration role for `prisma migrate deploy`. If a two-role setup slows Phase 2, at minimum never use the database owner/superuser for routine requests in production.
-- Scope Vercel variables per environment (Production, Preview, Development). Do not let Preview deployments reuse production credentials by default.
-- Rotate credentials in Railway, update both Vercel and the worker, redeploy, and then revoke the old credential. A rotation is incomplete until every running deployment and connection pool has been replaced.
-- Run migrations from CI or a one-off job using the migration role — never from multiple Vercel builds in parallel. `npm run build` only runs `prisma generate`; it must not run migrations.
-
-### Connection limits and pooling
-
-Each Node.js process owns its own `pg` pool. On Vercel, one function instance is one process; autoscaling creates more instances, each with its own pool. On Railway, every worker replica also owns its own pool.
+Ingest, replay, and re-enable write PostgreSQL rows and leave the outbox marker unset:
 
 ```text
-worst-case Postgres connections
-  = (active Vercel function instances × DATABASE_POOL_MAX on Vercel)
-  + (worker replicas × DATABASE_POOL_MAX on worker)
-  + migration / admin sessions
+Event + Delivery(status = PENDING, nextAttemptAt <= now, enqueuedAt = NULL)
+Endpoint.status = ACTIVE
+User.isDemo = false
 ```
 
-Example budget:
+- **Ingest** (Phase 3): transaction inserts `Event` and fan-out `Delivery` rows with `enqueuedAt = NULL`, then returns `202`. Duplicate idempotency handling returns the existing event without creating new deliveries.
+- **Replay** (later phase): creates/rearms pending delivery rows with `enqueuedAt = NULL` for `ACTIVE` endpoints.
+- **Re-enable** (Phase 2, implemented): one transaction sets the endpoint to `ACTIVE`, resets `consecutiveFailures` and disabled metadata, and executes `Delivery.updateMany({ status: PENDING, endpointId }, { enqueuedAt: null })`.
+- The web app makes **no Redis call and no call to the worker**. Once the transaction commits, the request is done.
 
-| Consumer | Setting | Worst case |
-| --- | --- | --- |
-| Vercel functions | `DATABASE_POOL_MAX=3` | 20 concurrent instances × 3 = 60 |
-| Railway worker | `DATABASE_POOL_MAX=10` | 1 replica × 10 = 10 |
-| Migrations / `psql` | one-off | ~2 |
-| **Total** | | **~72** |
+Schema support is already migrated:
 
-Guidelines:
+- `Delivery.enqueuedAt TIMESTAMP(3) NULL`
+- Partial index:
+  ```sql
+  CREATE INDEX "Delivery_outbox_due_idx"
+    ON "Delivery"("nextAttemptAt", "id")
+    WHERE "enqueuedAt" IS NULL AND "status" = 'PENDING';
+  ```
 
-- Check Railway's actual Postgres connection cap for your plan and region before launch; do not assume the example is safe for your concurrency.
-- Keep the Vercel pool small (`3` or less) because serverless concurrency multiplies it. The worker can use `10` because it is one long-lived process; scale it down per replica if you run more replicas.
-- Keep `pg` idle timeout at 10s and connection timeout at 5s (the defaults in `src/lib/prisma-client.ts`) so abandoned serverless instances release connections quickly.
-- Monitor `pg_stat_activity` / connection counts from Railway. If the plan's cap is reached, either reduce per-instance pool size, limit Vercel concurrency, or put **Railway PgBouncer** in front of Postgres for external clients.
-- If PgBouncer is added: use its pooling public URL for Vercel runtime traffic, keep migrations on a direct (unpooled) connection, and retest transactions and prepared statements under transaction pooling. The worker can keep using private networking.
-- A connection pool is per process, not global across Vercel. There is no shared pool to tune in one place; the environment variables plus concurrency limits are the control surface.
+### Dispatch path (worker)
 
-## 3. Redis: private-only worker access
+The **outbox dispatcher** runs inside the Railway worker (implementation in the worker phase, roughly every 1 second):
 
-### Why Vercel must not connect directly
+1. Select due rows using the partial index:
+   - `status = 'PENDING'`
+   - `enqueuedAt IS NULL`
+   - `nextAttemptAt <= now()`
+   - endpoint `status = 'ACTIVE'`
+   - owner `isDemo = false`
+   - ordered by `(nextAttemptAt, id)`, bounded batch (keyset pagination for backlog).
+2. Enqueue each row into BullMQ using its deterministic job ID:
+   - `delivery-<deliveryId>-run-<runNumber>` (no `:` allowed).
+3. After BullMQ accepts the add, set `enqueuedAt = now()` on that delivery row. If the add fails, leave `enqueuedAt = NULL` so the next tick retries. The database row remains the source of truth.
+4. Duplicate adds with the same job ID are idempotent because BullMQ ignores an existing job with the same ID. If a stale terminal job with that ID is retained, the sweeper removes and re-adds it after the grace period.
 
-Railway databases are private by default. Adding **Public Access** creates a TCP proxy and a `REDIS_PUBLIC_URL`. Important details about Railway's TCP proxy:
+Disabled and auto-disabled endpoints are excluded, so their pending rows stay paused and untouched. Re-enabling resets `enqueuedAt = NULL`, and the next dispatcher tick resumes them without the web app touching Redis.
 
-- It forwards raw TCP; it does **not terminate or add TLS itself**.
-- Railway's standard Redis service speaks plain RESP, not TLS. Therefore `redis://...` through the public proxy transmits the Redis password and every queue command in plaintext over the internet.
-- Putting `rediss://` in front of a non-TLS Redis endpoint does not magically encrypt it; the client TLS handshake will fail or the endpoint still needs TLS termination.
-- Vercel functions cannot join Railway's private network, so there is no private Vercel → Redis route on Hobby.
+### Sweeper (lost-job recovery)
 
-Therefore:
+The sweeper core already exists in `src/worker/sweeper.ts`; the periodic leader-locked runner is added in the worker phase.
 
-- **Do not enable Public Access / a TCP proxy on the production Redis service.**
-- **Do not put `REDIS_URL` or `REDIS_PASSWORD` in Vercel environment variables.**
-- Do not expose Redis through a public domain, domain-based HTTP proxy, or unauthenticated tunnel.
+- Runs every 30s using a Redis leader lock so only one worker sweeps.
+- Default grace: 60s. Only rows with `nextAttemptAt <= now - grace` are considered.
+- Same filters as dispatch: `PENDING`, non-demo, endpoint `ACTIVE`. Keyset scan ordered by `(nextAttemptAt, id)`, batch size 100.
+- If no job exists with the deterministic ID: add it with the same ID.
+- If the retained job state is `completed` or `failed`: remove it, then add the same ID.
+- If the state is `waiting`, `delayed`, `active`, or `waiting-children`: skip.
+- Job retention is bounded (`removeOnComplete` 1000, `removeOnFail` 5000) only as a memory safeguard; PostgreSQL remains authoritative.
 
-If you later move to a Redis provider that offers genuine TLS on a public endpoint (or configure Redis/stunnel TLS yourself), direct access becomes possible with `rediss://`, CA/hostname validation, and a small bounded ioredis pool. That is a deliberate architecture change and must be re-reviewed; it is not the current plan.
+### Delivery, retry, and auto-disable ownership
 
-### Worker → Redis over Railway private networking
+- The worker runs each HTTP attempt, signs headers, checks response/timeout, records `DeliveryAttempt`, and updates delivery state.
+- On failure before the 8-attempt budget, the worker persists the next delay and reschedules with BullMQ `moveToDelayed` + `DelayedError`. BullMQ `attempts` stays `1`; `Delivery.attemptCount` is authoritative.
+- After 5 consecutive dead-lettered deliveries for an endpoint, the worker sets endpoint `AUTO_DISABLED` (worker phase). Pending rows remain and become paused until re-enable.
+- The outbound scheduling rate limit (per-customer Redis token bucket: burst 10, refill 5 tokens/s, delays but never drops) also runs inside the worker, because Vercel has no Redis access.
 
-Run the worker and Redis in the same Railway project and environment. Set only on the worker:
+### Why polling every second is acceptable
 
-```bash
-REDIS_URL="redis://default:<redis-password>@<redis-service>.railway.internal:6379"
-```
+The partial index contains only un-enqueued pending rows, so the poll is tiny in steady state. With a bounded batch and keyset pagination, sustained backlog drains without loading all rows into memory. Worst-case extra latency before the first attempt is about one dispatcher tick (~1s) plus queue wait. If throughput later requires it, PostgreSQL `LISTEN/NOTIFY` can wake the worker while keeping the same outbox table as the source of truth.
 
-- `<redis-service>` is the Redis service's Railway name; the private DNS suffix is `.railway.internal`, resolvable only inside the same project/environment.
-- Keep the password strong and stored as a Railway variable. Redis password authentication is not a substitute for network isolation; use both.
-- The private network avoids public internet exposure. Railway's default Redis container still speaks plain RESP; if your threat model requires application-layer TLS *inside* the private network, terminate TLS with stunnel/a TLS-enabled Redis configuration and use `rediss://` with verification. Do not silently turn off certificate checks.
-- `createRedisConnection()` in `src/lib/redis.ts` sets `maxRetriesPerRequest: null`, which BullMQ requires for blocking commands. TLS-enabled URLs can be passed as `rediss://` without code changes.
+## 5. Redis 8.10 (worker-only)
 
-### Required Redis configuration for queue durability
+Redis is reachable only from the Railway worker over the private network.
 
-BullMQ treats Redis as its scheduling store; evicting keys loses scheduled jobs and locks. Production Redis must have:
+Required production configuration:
 
-| Setting | Required value | Why |
-| --- | --- | --- |
-| `maxmemory-policy` | `noeviction` | If memory fills, Redis must reject writes with an error rather than silently evict queue keys. |
-| `appendonly` | `yes` | AOF persistence restores BullMQ state after Redis restarts. |
-| `appendfsync` | `everysec` | Bounded durability with acceptable latency; `always` is stronger but slower. |
-| `requirepass` | strong random password | Defense in depth inside the private network. |
-| Persistence volume | mounted and monitored | Container restarts must retain AOF data. |
-| Public TCP proxy | disabled | No internet exposure of plaintext Redis. |
+- Password authentication (`requirepass`), URL includes the password; never expose a public TCP proxy.
+- `maxmemory-policy noeviction` — evicting BullMQ keys would silently lose or corrupt jobs.
+- AOF persistence: `appendonly yes`, `appendfsync everysec`, stored on a persistent volume.
+- TLS via `rediss://` if the connection crosses an untrusted network (optional on Railway private networking; required for any public endpoint, which should not exist).
 
-The local `docker-compose.yml` enforces these settings for Redis `8.10.5`. Railway's stock Redis template may not ship with `noeviction` and AOF enabled; **verify and configure the production service explicitly** (custom start command/config or a service definition that sets them). Add a worker startup assertion that fails readiness if `CONFIG GET maxmemory-policy` is not `noeviction` or `appendonly` is not `yes`.
+Startup assertions in the worker (worker phase):
 
-Also ensure enough memory headroom for the queue and alert before `noeviction` starts rejecting writes. `noeviction` failures are safe for correctness (the database remains the source of truth and the sweeper retries), but they stop new scheduling until memory is freed or the instance is resized.
+- `parseWorkerEnv()` requires `REDIS_URL` and rejects non-`redis://`/`rediss://` schemes.
+- On startup, verify `maxmemory-policy === "noeviction"` and AOF is enabled (`appendonly === "yes"`). Fail fast on mismatch instead of running with unsafe eviction settings.
+- BullMQ requires `maxRetriesPerRequest: null` on its ioredis connection (`src/worker/redis.ts`).
 
-## 4. Authenticated enqueue bridge (Vercel → worker)
+Web/Vercel must not have `REDIS_URL` set. The web environment parser ignores it entirely.
 
-Because PostgreSQL is committed first, the web app only needs a fast, best-effort way to wake the worker's queue. That is the enqueue bridge, to be implemented in a later phase on the Railway worker's public HTTPS domain.
-
-**Request shape (planned):**
-
-```http
-POST https://<worker-public-domain>/internal/enqueue
-Authorization: Bearer <INTERNAL_ENQUEUE_SECRET>
-Content-Type: application/json
-
-{ "deliveryId": "<uuid>", "runNumber": 1 }
-```
-
-**Required properties:**
-
-1. **TLS only:** Railway supplies HTTPS for the worker domain. The bridge must reject plain HTTP and be reachable only through the worker's public HTTPS domain. Health checks can live on a separate path/port (`WORKER_HEALTH_PORT`).
-2. **Shared secret:** `INTERNAL_ENQUEUE_SECRET` is at least 32 characters of high-entropy random data (e.g. `openssl rand -hex 32`), stored in both Vercel and Railway env. Compare it in constant time; reject missing/invalid headers with `401`. Do not log the header. Rotate both sides together. If zero-downtime rotation is needed, support a two-secret overlap window later.
-3. **Narrow capability:** the request contains only delivery identifiers. The worker loads the row from PostgreSQL, confirms it is `PENDING`, its endpoint is `ACTIVE`, the event owner is not demo, and `runNumber` matches, then enqueues using `enqueueDeliveryJob` / `buildDeliveryJobId`. It never accepts an arbitrary Redis command, payload, URL, job data, or job ID from the caller.
-4. **Idempotency:** deterministic job IDs make repeated bridge calls safe. BullMQ ignores an existing waiting/delayed/active job with the same ID. Repeated calls cannot create duplicate concurrent work for the same run.
-5. **Bounded work:** enforce a small request body limit, a short timeout, and rate limiting per credential/route. Do not hold a database transaction open while calling Redis.
-6. **Failure is non-fatal:** Vercel calls the bridge with a short timeout (for example 1–2s) after the database commit. Any network, timeout, 5xx, or auth error is logged without failing the HTTP 202 response. The worker's periodic sweeper repairs overdue rows (30s interval, 60s grace), so recovery is bounded without requiring a synchronous queue round trip.
-7. **Network controls:** on Hobby, Vercel outbound IPs are not static, so an IP allowlist is not a reliable primary control. The bearer secret + TLS + narrow API + rate limits are the controls. Use a Vercel production deployment only; never expose the bridge secret in client bundles.
-
-**Operational check:** from Vercel's server-side runtime, only the worker HTTPS hostname is contacted, never `*.railway.internal` and never Redis. From the Railway worker, Redis is contacted only via the private hostname.
-
-## 5. Worker process requirements
-
-The worker will be a separate long-running Railway service built from the same repository, not a Vercel function:
-
-- Use the same Railway project/environment and US East region as PostgreSQL and Redis.
-- Startup must validate configuration with `parseEnv`, test PostgreSQL connectivity, ping Redis, and assert `maxmemory-policy=noeviction` + AOF before reporting ready on `WORKER_HEALTH_PORT`.
-- The process owns the BullMQ `Worker`, the enqueue bridge, the periodic sweeper runner with Redis leader lock, and later the SSRF-safe delivery loop, retries, DLQ, and signing.
-- Handle `SIGTERM`/`SIGINT` gracefully: stop accepting new jobs, finish or safely release active jobs, close BullMQ worker/queue, close Redis connections, and disconnect Prisma so Railway can roll deployments without leaving stale locks.
-- If you run multiple worker replicas, BullMQ shares consumption, but each replica multiplies PostgreSQL pool usage. The sweeper leader lock ensures only one replica sweeps at a time; the enqueue bridge can run behind Railway's load balancing.
-- Keep connection lifetimes long. The worker does not need serverless-friendly connection churn; it should keep its pool warm and bounded.
-
-## 6. Environment matrix
+## 6. Secrets and environment variables per service
 
 | Variable | Vercel web | Railway worker | Notes |
 | --- | --- | --- | --- |
-| `NODE_ENV` | `production` | `production` | Production uses `https://` for `APP_URL`. |
-| `APP_URL` | `https://<your-domain>` | `https://<your-domain>` | Required to be HTTPS in production. |
-| `DATABASE_URL` | Railway **public** URL + `sslmode=require` | Railway **private** `postgres.railway.internal` URL | Never use private hostname on Vercel. |
-| `DATABASE_POOL_MAX` | `3` | `10` per replica | Size against actual plan connection cap. |
-| `REDIS_URL` | **not set** | Private `redis://...@<service>.railway.internal:6379` | Never expose to Vercel. |
-| `INTERNAL_ENQUEUE_SECRET` | set (32+ chars) | set (same value) | Bearer auth for the enqueue bridge. |
-| `BETTER_AUTH_SECRET` | set | not needed | Phase 2 auth. |
-| `ENCRYPTION_KEY` | set | set | Base64 32 bytes; both sides must decrypt signing secrets. |
-| `DELIVERY_*`, `SWEEPER_*`, `WORKER_*` | defaults | explicit production values | Worker owns sweep/retry/concurrency. |
-| `AWS_REGION`, `S3_BUCKET` | only if web signs uploads later | set | Keep bucket private. |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | avoid if not needed | set least-privilege keys or use an available role | Do not put AWS keys in client-exposed env. |
-| `GOOGLE_*`, `GITHUB_*` OAuth | set | not needed | Phase 2. |
+| `NODE_ENV` | `production` | `production` | `APP_URL` must be HTTPS in production. |
+| `APP_URL` | public HTTPS origin | not needed | Better Auth `baseURL`/trusted origin. |
+| `DATABASE_URL` | Railway public TLS URL | Railway private URL | Different network paths, same database. |
+| `DATABASE_POOL_MAX` | `3` | `10` | Tune to Railway limits. |
+| `REDIS_URL` | **do not set** | `redis://…@redis.railway.internal:6379` | Worker-only; web schema has no Redis field. |
+| `BETTER_AUTH_SECRET` | required (min 32 chars) | not needed | Generate with `openssl rand -hex 32`. |
+| `ENCRYPTION_KEY` | required | required | Base64 32 bytes (`openssl rand -base64 32`). Web encrypts new secrets; worker decrypts for signing. Same value in both. |
+| `SIGNING_SECRET_OVERLAP_HOURS` | `24` (0–720) | same | Rotation overlap; 0 is valid. |
+| `ALLOW_LOCALHOST_WEBHOOKS` | `false` | `false` | Env validation rejects `true` in production. |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
+| `DELIVERY_*`, `SWEEPER_*`, `WORKER_*` | ignored | set | Retry/sweeper/worker tuning. |
+| `AWS_REGION`, `S3_BUCKET` | not needed | set | S3 later phase; prefer IAM role over static keys. |
 
-## 7. Deployment checklist
+Removed from the design: `INTERNAL_ENQUEUE_SECRET` (the HTTPS bridge no longer exists) and any Vercel Redis variables.
 
-### Railway
+Credential handling rules:
 
-1. Create a Railway project in **US East**; add PostgreSQL 18 and Redis 8.10.5 in the same project/environment.
-2. Do **not** add Public Access / TCP proxy to Redis.
-3. Configure Redis with a strong password, AOF (`appendonly yes`, `appendfsync everysec`), `maxmemory-policy noeviction`, and a persistent volume. Verify with a Railway shell/job inside the project.
-4. Create the runtime migration role and app role per Section 2. Run `prisma migrate deploy` once per release using the public TLS URL from CI/one-off job. Seed the read-only demo tenant only if desired (`npm run db:seed`).
-5. Deploy the worker with private `DATABASE_URL` and `REDIS_URL`, `DATABASE_POOL_MAX=10`, production retry/sweeper settings, `INTERNAL_ENQUEUE_SECRET`, `ENCRYPTION_KEY`, and S3 variables once that phase exists.
-6. Confirm worker readiness: DB query works, Redis ping works, `noeviction`/AOF assertions pass, health port responds, and logs never print secrets or full URLs.
+- Use separate values per environment (local vs production).
+- Never commit `.env`; use the hosting provider's encrypted environment store.
+- Rotate `BETTER_AUTH_SECRET` by invalidating sessions; rotating `ENCRYPTION_KEY` requires re-encrypting `EndpointSecret` ciphertexts in a planned migration because the key is not stored alongside the data.
+- API keys are shown once and stored as SHA-256 hashes; signing secrets are encrypted AES-256-GCM and never returned after creation/rotation.
 
-### Vercel
+## 7. S3 (later phase)
 
-1. Set the project's function region to **`iad1`**.
-2. Set `DATABASE_URL` to Railway's **public** Postgres URL with `sslmode=require`; set `DATABASE_POOL_MAX=3`.
-3. Set `APP_URL` to the production HTTPS URL, `NODE_ENV=production`, `BETTER_AUTH_SECRET`, `ENCRYPTION_KEY`, and `INTERNAL_ENQUEUE_SECRET`.
-4. Do **not** set `REDIS_URL` or Redis credentials in Vercel.
-5. Configure the worker's public HTTPS bridge URL (later phase) and keep the bridge call timeout short and failure-tolerant.
-6. Deploy; verify a server-side database query succeeds with TLS (`pg_stat_ssl.ssl = t`), the bridge request succeeds with the bearer secret, and an induced bridge failure still leaves the delivery recoverable by the sweeper.
-7. Confirm preview deployments cannot reach production data unless explicitly intended.
+- Private bucket, Block Public Access enabled, SSE enabled.
+- Store payloads above 32 KiB and dead-letter archives under request-owned unique keys.
+- Use an IAM role/policy scoped to the bucket; avoid static keys where possible.
+- If a payload upload fails after the database transaction failed/rolled back, delete the losing object best-effort.
 
-### Post-deploy smoke checks
+## 8. Post-deploy smoke checks
 
-- [ ] Vercel function region shows `iad1`; Railway services show US East.
-- [ ] Vercel → Postgres connection reports TLS enabled; no plaintext connection succeeds.
-- [ ] Redis has no public domain or TCP proxy; worker connects over `.railway.internal`.
-- [ ] Redis returns `maxmemory-policy = noeviction` and `appendonly = yes`.
-- [ ] Worker starts cleanly and passes readiness assertions.
-- [ ] `POST /api/events` commits rows and enqueues via the bridge; breaking the bridge still returns `202` and the sweeper repairs the job within the configured interval + grace.
-- [ ] Rotating a database or Redis password is possible without committing secrets or leaking them in logs.
+1. `https://<app>/` returns 200; `/sign-in` renders.
+2. `GET https://<app>/api/endpoints` without a session returns `401`.
+3. OAuth callback URLs in GitHub/Google point at `https://<app>/api/auth/callback/{github,google}`.
+4. Sign in, create an endpoint, and verify a new `Endpoint` and encrypted `EndpointSecret` row exist in PostgreSQL.
+5. Confirm Vercel environment variables contain no `REDIS_URL` and no bridge secret.
+6. After the worker phase: create a pending delivery with `enqueuedAt = NULL`, confirm the outbox dispatcher sets `enqueuedAt` and adds the BullMQ job within about 1–2 seconds, and confirm killing Redis/worker state is repaired by the sweeper.
 
-## 8. Residual risks and review triggers
+## 9. Residual risks and mitigations
 
-- **Public Postgres endpoint:** required for Vercel → Railway on Hobby because Vercel cannot use Railway private networking. It is internet-exposed and must use TLS, strong credentials, least-privilege roles, and credential rotation. Revisit if you move to a private connectivity option or a TLS-verified provider endpoint.
-- **TLS identity with `sslmode=require`:** encryption without certificate validation does not authenticate the server against an active attacker. Upgrade to `verify-full` + CA when the provider supports it and the threat model requires it.
-- **Single-node Redis:** AOF improves durability but is not a backup strategy or high availability. Schedule backups, monitor disk/memory, test restore, and plan for Railway Redis HA or a managed TLS Redis provider if availability requirements grow.
-- **Redis full under `noeviction`:** writes fail rather than lose data. Correctness is preserved by PostgreSQL + sweeper, but scheduling latency increases until capacity is restored. Alert on memory usage.
-- **Bridge bearer secret:** single-factor auth on a public HTTPS endpoint. Use a long random value, rate limiting, constant-time comparison, no sensitive data in logs, and rotation. Do not expand the bridge into an admin API.
-- **Serverless connection bursts:** an unexpected Vercel traffic spike can exhaust Postgres connections even with pool size 3. Monitor connection counts; use PgBouncer or concurrency controls before raising pool sizes.
-- **S3:** keep the bucket private with Block Public Access and least-privilege worker credentials. Never use public-read objects for payloads or DLQ archives, even if a customer asks for a download link (use short-lived presigned URLs later).
+| Risk | Mitigation |
+| --- | --- |
+| Vercel public database traffic crosses the internet | Enforce `sslmode=require`/`verify-full`, strong DB credentials, restricted runtime role, no public read access beyond the DB proxy endpoint. |
+| Serverless connection bursts exhaust PostgreSQL connections | Small per-process pool (`DATABASE_POOL_MAX=3`), same-region deployment, Railway connection limits, monitor connection counts. |
+| Outbox dispatcher latency or downtime | Dispatcher runs continuously in the worker; failed adds stay `enqueuedAt = NULL` for the next tick; sweeper repairs lost jobs after restarts. First-attempt latency includes up to ~1s poll time. |
+| Dispatcher polling load | Partial index on only un-enqueued pending rows, bounded batch, keyset pagination. |
+| Worker crash mid-attempt | Row stays `PENDING`; BullMQ stalled-job recovery plus sweeper deterministic-ID repair re-enqueue. |
+| Redis data loss | `noeviction`, AOF everysec, persistent volume, password auth, private network, startup assertions; PostgreSQL can rebuild queue state for pending deliveries. |
+| Signing secret exposure | AES-256-GCM encryption at rest, show-once plaintext, rotation with configurable overlap, no secret logging. |
+| DNS rebinding / SSRF | Creation-time URL checks are not sufficient; worker must resolve and vet every address at send time and pin the vetted lookup (no redirects, no proxy). |
 
-## References
+## 10. Operational cautions
 
-- Railway Redis: <https://docs.railway.com/databases/redis>
-- Railway TCP Proxy: <https://docs.railway.com/networking/tcp-proxy>
-- Railway Private Networking: <https://docs.railway.com/networking/private-networking>
-- Railway Connection Pooling / PgBouncer: <https://docs.railway.com/guides/connection-pooling-pgbouncer>
-- Vercel function regions: <https://vercel.com/docs/functions/configuring-functions/region>
+- Redis AOF everysec can lose up to about one second of acknowledged writes on host failure. Because PostgreSQL is authoritative, the sweeper/dispatcher can reconstruct missing BullMQ jobs for `PENDING` deliveries. `DeliveryAttempt` rows created just before a crash are reconciled by the worker's idempotent attempt handling in the worker phase.
+- Railway private hostnames do not resolve from Vercel. Using `*.railway.internal` in Vercel is a deployment bug.
+- Rotating `ENCRYPTION_KEY` is not a drop-in env change: existing ciphertexts must be re-encrypted. Plan a dual-key migration before rotating.
+- If Railway changes its public database endpoint or CA, update Vercel's `DATABASE_URL` and redeploy.
+- The demo tenant (`User.isDemo = true`) is read-only. Worker, outbox dispatcher, and sweeper must all exclude demo rows, and API mutation routes reject demo sessions with `403`.

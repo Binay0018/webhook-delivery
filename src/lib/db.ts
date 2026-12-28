@@ -4,14 +4,16 @@ import { createPrismaClient } from "@/lib/prisma-client";
 
 const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
 
-function createAppPrismaClient(): PrismaClient {
-  const env = getServerEnv();
-  return createPrismaClient(env.DATABASE_URL, { maxConnections: env.DATABASE_POOL_MAX });
-}
-
-// Reuse one client across Next.js hot reloads and warm serverless invocations.
-export const prisma: PrismaClient = globalForPrisma.prisma ?? createAppPrismaClient();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = prisma;
+/**
+ * Lazily creates the web/API Prisma client. Keeping this lazy means importing
+ * pure modules (crypto, validation, tests) never opens a database pool.
+ */
+export function getPrisma(): PrismaClient {
+  if (!globalForPrisma.prisma) {
+    const env = getServerEnv();
+    globalForPrisma.prisma = createPrismaClient(env.DATABASE_URL, {
+      maxConnections: env.DATABASE_POOL_MAX,
+    });
+  }
+  return globalForPrisma.prisma;
 }

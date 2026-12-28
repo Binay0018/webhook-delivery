@@ -17,7 +17,6 @@ import {
   type PrismaClient,
 } from "@/generated/prisma/client";
 import { buildDeliveryJobId } from "@/lib/delivery/job-id";
-import { sweepOverdueDeliveries } from "@/lib/delivery/sweeper";
 import { createPrismaClient } from "@/lib/prisma-client";
 import {
   createDeliveryQueue,
@@ -27,8 +26,9 @@ import {
   enqueueDeliveryJob,
   type DeliveryJobData,
   type DeliveryQueueAdd,
-} from "@/lib/queue/delivery-queue";
-import { createRedisConnection } from "@/lib/redis";
+} from "@/worker/queue";
+import { createRedisConnection } from "@/worker/redis";
+import { sweepOverdueDeliveries } from "@/worker/sweeper";
 import { getIntegrationEnv } from "../helpers/integration";
 
 jest.setTimeout(30_000);

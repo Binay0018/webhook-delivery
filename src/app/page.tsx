@@ -1,23 +1,25 @@
-const foundations = [
+import Link from "next/link";
+
+const features = [
   {
-    label: "Database",
-    value: "PostgreSQL 18",
-    detail: "Prisma 7 + driver adapter, full multi-tenant schema",
+    label: "Auth",
+    value: "OAuth + sessions",
+    detail: "Better Auth 1.7 with GitHub or Google OAuth and Prisma-backed sessions",
   },
   {
-    label: "Queue",
-    value: "Redis 8.10.5",
-    detail: "BullMQ 6, AOF persistence, maxmemory-policy noeviction",
+    label: "API keys",
+    value: "whk_ · shown once",
+    detail: "SHA-256 hash + prefix stored; immediate revocation per integration",
   },
   {
-    label: "Retries",
-    value: "8 attempts · full jitter",
-    detail: "30s base, 1h cap, environment-configurable for tests and demos",
+    label: "Endpoints",
+    value: "Signed with whsec_",
+    detail: "AES-256-GCM secrets, rotation overlap, pause/resume without losing deliveries",
   },
   {
-    label: "Next up",
-    value: "Phase 2",
-    detail: "OAuth, API keys, endpoints, and signing-secret rotation",
+    label: "Outbox",
+    value: "Postgres → worker",
+    detail: "Vercel writes PostgreSQL only; the worker dispatcher and sweeper own Redis",
   },
 ];
 
@@ -30,19 +32,34 @@ export default function HomePage() {
       />
       <section className="relative w-full max-w-5xl">
         <div className="mb-8 inline-flex items-center gap-2 rounded-full border border-sky-400/30 bg-sky-400/10 px-3 py-1 text-xs font-semibold tracking-[0.18em] text-sky-300 uppercase">
-          Phase 1 · Foundation
+          Phase 2 · Accounts &amp; endpoints
         </div>
         <h1 className="max-w-3xl text-4xl font-semibold tracking-tight text-white sm:text-6xl">
           Webhook Delivery Service
         </h1>
         <p className="mt-5 max-w-2xl text-base leading-7 text-slate-300 sm:text-lg">
-          Reliable, signed webhook fan-out with durable retries, per-attempt
-          logs, dead-letter replay, and tenant isolation. The infrastructure
-          and schema are in place; product features arrive phase by phase.
+          Reliable, signed webhook fan-out with durable retries, per-attempt logs,
+          dead-letter replay, and tenant isolation. Sign in with OAuth to manage endpoints,
+          signing secrets, and ingestion API keys.
         </p>
 
+        <div className="mt-8 flex flex-wrap gap-3">
+          <Link
+            href="/sign-in"
+            className="rounded-xl bg-sky-400 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-300"
+          >
+            Sign in
+          </Link>
+          <Link
+            href="/dashboard"
+            className="rounded-xl border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-200 transition hover:border-slate-500 hover:text-white"
+          >
+            Open dashboard
+          </Link>
+        </div>
+
         <dl className="mt-12 grid gap-4 sm:grid-cols-2">
-          {foundations.map((item) => (
+          {features.map((item) => (
             <div
               key={item.label}
               className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-5 backdrop-blur"

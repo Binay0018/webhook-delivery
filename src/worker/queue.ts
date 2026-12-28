@@ -32,9 +32,10 @@ export function createDeliveryQueue(connection: Redis, prefix = "bull"): Queue<D
 export type DeliveryQueueAdd = Pick<Queue<DeliveryJobData>, "add">;
 
 /**
- * Best-effort immediate enqueue. Callers MUST commit the Event/Delivery rows
- * first. If this throws, the HTTP 202 still stands and the sweeper repairs the
- * missing BullMQ job from the overdue database row.
+ * Enqueue one BullMQ job with its deterministic ID. Only the worker process
+ * (dispatcher/sweeper) calls this; the Vercel web app never imports it. The
+ * database row is the source of truth, so duplicate adds with the same job ID
+ * are harmless.
  */
 export async function enqueueDeliveryJob(
   queue: DeliveryQueueAdd,

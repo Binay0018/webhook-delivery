@@ -212,6 +212,9 @@ model Delivery {
   replayCount   Int            @default(0)
   attemptCount  Int            @default(0)
   nextAttemptAt DateTime       @default(now())
+  // Outbox marker: null means "not yet handed to BullMQ by the worker
+  // dispatcher". Ingest, replay, and re-enable always write null.
+  enqueuedAt    DateTime?
   lastError     String?
   completedAt   DateTime?
   createdAt     DateTime       @default(now())
