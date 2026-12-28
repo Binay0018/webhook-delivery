@@ -1,0 +1,266 @@
+// Prisma 7: the datasource URL is configured in prisma7.config.ts, not here.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum EndpointStatus {
+  ACTIVE
+  DISABLED
+  AUTO_DISABLED
+}
+
+enum DemoReceiverMode {
+  SUCCESS
+  FAIL
+  FAIL_ONCE
+  TIMEOUT
+}
+
+enum DeliveryStatus {
+  PENDING
+  SUCCEEDED
+  DEAD_LETTER
+}
+
+enum AttemptStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+enum DeadLetterStatus {
+  OPEN
+  REPLAYED
+}
+
+// ---------------------------------------------------------------------------
+// Better Auth models (compatible with Better Auth 1.7.x, Prisma adapter)
+// ---------------------------------------------------------------------------
+
+model User {
+  id            String   @id
+  name          String
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  image         String?
+  isDemo        Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sessions       Session[]
+  accounts       Account[]
+  apiKeys        ApiKey[]
+  endpoints      Endpoint[]
+  events         Event[]
+  demoReceiver   DemoReceiver?
+  replayedLetters DeadLetter[] @relation("DeadLetterReplayedBy")
+}
+
+model Session {
+  id        String   @id
+  expiresAt DateTime
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ipAddress String?
+  userAgent String?
+  userId    String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+// ---------------------------------------------------------------------------
+// Application models
+// ---------------------------------------------------------------------------
+
+model ApiKey {
+  id         String    @id @default(uuid())
+  userId     String
+  name       String
+  keyPrefix  String
+  keyHash    String    @unique
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  events Event[]
+
+  @@index([userId])
+}
+
+model Endpoint {
+  id                  String         @id @default(uuid())
+  userId              String
+  name                String
+  url                 String
+  status              EndpointStatus @default(ACTIVE)
+  disabledAt          DateTime?
+  disabledReason      String?
+  consecutiveFailures Int            @default(0)
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  secrets      EndpointSecret[]
+  deliveries   Delivery[]
+  demoReceiver DemoReceiver?
+
+  @@index([userId, status])
+}
+
+// One row per signing secret. The current secret has expiresAt = null and is
+// unique per endpoint via a partial unique index in the initial migration.
+// Older secrets keep a non-null expiresAt during rotation overlap.
+model EndpointSecret {
+  id               String    @id @default(uuid())
+  endpointId       String
+  secretCiphertext Bytes
+  createdAt        DateTime  @default(now())
+  expiresAt        DateTime?
+
+  endpoint Endpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([endpointId, expiresAt])
+}
+
+model DemoReceiver {
+  id         String           @id @default(uuid())
+  userId     String           @unique
+  endpointId String           @unique
+  token      String           @unique
+  mode       DemoReceiverMode @default(SUCCESS)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint Endpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+}
+
+model Event {
+  id             String   @id @default(uuid())
+  userId         String
+  apiKeyId       String?
+  type           String
+  idempotencyKey String
+  requestHash    String
+  payload        Bytes?
+  payloadS3Key   String?
+  payloadSize    Int
+  createdAt      DateTime @default(now())
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  apiKey     ApiKey?    @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+  deliveries Delivery[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@index([apiKeyId])
+}
+
+model Delivery {
+  id            String         @id @default(uuid())
+  eventId       String
+  endpointId    String
+  status        DeliveryStatus @default(PENDING)
+  runNumber     Int            @default(1)
+  replayCount   Int            @default(0)
+  attemptCount  Int            @default(0)
+  nextAttemptAt DateTime       @default(now())
+  lastError     String?
+  completedAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  event       Event             @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  endpoint    Endpoint          @relation(fields: [endpointId], references: [id], onDelete: Restrict)
+  attempts    DeliveryAttempt[]
+  deadLetters DeadLetter[]
+
+  @@unique([eventId, endpointId])
+  @@index([status, nextAttemptAt, id])
+  @@index([endpointId, status])
+}
+
+model DeliveryAttempt {
+  id             String        @id @default(uuid())
+  deliveryId     String
+  runNumber      Int
+  attemptNumber  Int
+  status         AttemptStatus @default(PENDING)
+  startedAt      DateTime      @default(now())
+  finishedAt     DateTime?
+  latencyMs      Int?
+  responseStatus Int?
+  failureReason  String?
+
+  delivery Delivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+
+  @@unique([deliveryId, runNumber, attemptNumber])
+  @@index([deliveryId, startedAt])
+}
+
+model DeadLetter {
+  id                 String           @id @default(uuid())
+  deliveryId         String
+  runNumber          Int
+  status             DeadLetterStatus @default(OPEN)
+  reason             String?
+  lastResponseStatus Int?
+  lastError          String?
+  archiveS3Key       String?
+  createdAt          DateTime         @default(now())
+  replayedAt         DateTime?
+  replayedByUserId   String?
+
+  delivery   Delivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  replayedBy User?    @relation("DeadLetterReplayedBy", fields: [replayedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([deliveryId, runNumber])
+  @@index([status, createdAt])
+}
