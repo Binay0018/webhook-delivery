@@ -269,6 +269,17 @@ docker compose exec -T postgres psql -U webhook -d webhook_delivery -c 'SELECT d
 
 Expect `enqueuedAt` to be empty/NULL for ingests, `status = PENDING`, and paused rows for disabled endpoints. No BullMQ job exists yet until the worker phase's outbox dispatcher runs.
 
+### Try lint, typecheck, tests, and build with PowerShell
+
+Run each command separately (each is its own PowerShell invocation; there is no `&&`):
+
+```powershell
+npm run lint
+npm run typecheck
+npm test
+npm run build
+```
+
 ## Prerequisites
 
 - **Node.js 24 LTS** (CI pins `24.24.0`; `engines` accepts `>=24 <25`)

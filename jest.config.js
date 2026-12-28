@@ -10,6 +10,7 @@ const createJestConfig = nextJest({
 /** @type {import("jest").Config} */
 const customJestConfig = {
   testEnvironment: "node",
+  setupFiles: ["<rootDir>/tests/setup-test-db.js"],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/src/$1",
   },

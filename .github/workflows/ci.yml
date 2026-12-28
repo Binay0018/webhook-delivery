@@ -47,6 +47,13 @@ jobs:
           npm run db:deploy
           npm run db:seed
 
+      - name: Prepare test database
+        env:
+          DATABASE_URL: postgresql://webhook:webhook@localhost:5432/webhook_delivery_test
+        run: |
+          docker compose exec -T postgres createdb -U webhook webhook_delivery_test
+          npm run db:deploy
+
       - name: Lint
         run: npm run lint
 
