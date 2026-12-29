@@ -381,6 +381,221 @@ describe("observability metrics and dead-letter replay (integration)", () => {
     expect(bulk.skippedPausedCount).toBe(1);
   });
 
+  async function createBulkOpenDeadLetters(
+    userId: string,
+    endpointId: string,
+    count: number,
+    label: string,
+  ) {
+    const now = new Date();
+    const events = Array.from({ length: count }, (_, index) => ({
+      id: randomUUID(),
+      userId,
+      type: `bulk.${label}`,
+      idempotencyKey: `${label}-${index}-${randomUUID()}`,
+      requestHash: `hash-${label}-${index}-${randomUUID()}`,
+      payload: Buffer.from("{}"),
+      payloadSize: 2,
+    }));
+    await prisma.event.createMany({ data: events });
+
+    const deliveries = events.map((event) => ({
+      id: randomUUID(),
+      eventId: event.id,
+      endpointId,
+      status: DeliveryStatus.DEAD_LETTER,
+      runNumber: 1,
+      attemptCount: 8,
+      enqueuedAt: now,
+      completedAt: now,
+      lastError: "HTTP 500",
+    }));
+    await prisma.delivery.createMany({ data: deliveries });
+
+    const deadLetters = deliveries.map((delivery) => ({
+      id: randomUUID(),
+      deliveryId: delivery.id,
+      runNumber: 1,
+      status: DeadLetterStatus.OPEN,
+      reason: "MAX_ATTEMPTS_EXHAUSTED",
+    }));
+    await prisma.deadLetter.createMany({ data: deadLetters });
+
+    return {
+      deliveryIds: deliveries.map((d) => d.id),
+      deadLetterIds: deadLetters.map((dl) => dl.id),
+    };
+  }
+
+  it(
+    "replays more than 100 dead letters in batches of 100 while skipping paused endpoints",
+    async () => {
+      const userId = `obs-batch-${randomUUID()}`;
+      createdUserIds.push(userId);
+      await prisma.user.create({
+        data: {
+          id: userId,
+          name: "Replay Batch User",
+          email: `${userId}@example.com`,
+          emailVerified: true,
+        },
+      });
+      const activeEp = await prisma.endpoint.create({
+        data: {
+          userId,
+          name: "Batch Active EP",
+          url: "https://example.com/batch-active",
+          status: EndpointStatus.ACTIVE,
+        },
+      });
+      const disabledEp = await prisma.endpoint.create({
+        data: {
+          userId,
+          name: "Batch Disabled EP",
+          url: "https://example.com/batch-disabled",
+          status: EndpointStatus.DISABLED,
+        },
+      });
+
+      const active = await createBulkOpenDeadLetters(
+        userId,
+        activeEp.id,
+        205,
+        "single",
+      );
+      const paused = await createBulkOpenDeadLetters(
+        userId,
+        disabledEp.id,
+        3,
+        "paused",
+      );
+
+      const result = await replayAllDeadLetters(prisma, userId);
+      expect(result).toEqual({ replayedCount: 205, skippedPausedCount: 3 });
+
+      expect(
+        await prisma.deadLetter.count({
+          where: { id: { in: active.deadLetterIds }, status: DeadLetterStatus.REPLAYED },
+        }),
+      ).toBe(205);
+      expect(
+        await prisma.deadLetter.count({
+          where: { id: { in: active.deadLetterIds }, status: DeadLetterStatus.OPEN },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.deadLetter.count({
+          where: { id: { in: paused.deadLetterIds }, status: DeadLetterStatus.OPEN },
+        }),
+      ).toBe(3);
+
+      const activeDeliveries = await prisma.delivery.findMany({
+        where: { id: { in: active.deliveryIds } },
+        select: {
+          runNumber: true,
+          replayCount: true,
+          status: true,
+          attemptCount: true,
+          enqueuedAt: true,
+        },
+      });
+      expect(activeDeliveries).toHaveLength(205);
+      for (const delivery of activeDeliveries) {
+        expect(delivery).toMatchObject({
+          runNumber: 2,
+          replayCount: 1,
+          status: DeliveryStatus.PENDING,
+          attemptCount: 0,
+          enqueuedAt: null,
+        });
+      }
+
+      const pausedDeliveries = await prisma.delivery.findMany({
+        where: { id: { in: paused.deliveryIds } },
+        select: { runNumber: true, replayCount: true, status: true },
+      });
+      expect(
+        pausedDeliveries.every(
+          (delivery) =>
+            delivery.runNumber === 1 &&
+            delivery.replayCount === 0 &&
+            delivery.status === DeliveryStatus.DEAD_LETTER,
+        ),
+      ).toBe(true);
+    },
+    30_000,
+  );
+
+  it(
+    "processes more than 100 dead letters across concurrent replay-all calls without duplicates",
+    async () => {
+      const userId = `obs-batch-race-${randomUUID()}`;
+      createdUserIds.push(userId);
+      await prisma.user.create({
+        data: {
+          id: userId,
+          name: "Replay Batch Race User",
+          email: `${userId}@example.com`,
+          emailVerified: true,
+        },
+      });
+      const endpoint = await prisma.endpoint.create({
+        data: {
+          userId,
+          name: "Batch Race EP",
+          url: "https://example.com/batch-race",
+          status: EndpointStatus.ACTIVE,
+        },
+      });
+      const bulk = await createBulkOpenDeadLetters(userId, endpoint.id, 205, "race");
+
+      const results = await Promise.all([
+        replayAllDeadLetters(prisma, userId),
+        replayAllDeadLetters(prisma, userId),
+      ]);
+      expect(results.reduce((sum, result) => sum + result.replayedCount, 0)).toBe(205);
+      expect(results.every((result) => result.skippedPausedCount === 0)).toBe(true);
+
+      const deliveries = await prisma.delivery.findMany({
+        where: { id: { in: bulk.deliveryIds } },
+        select: {
+          runNumber: true,
+          replayCount: true,
+          status: true,
+          attemptCount: true,
+          enqueuedAt: true,
+        },
+      });
+      expect(deliveries).toHaveLength(205);
+      expect(
+        deliveries.every(
+          (delivery) =>
+            delivery.runNumber === 2 &&
+            delivery.replayCount === 1 &&
+            delivery.status === DeliveryStatus.PENDING &&
+            delivery.attemptCount === 0 &&
+            delivery.enqueuedAt === null,
+        ),
+      ).toBe(true);
+
+      expect(
+        await prisma.deadLetter.count({
+          where: { id: { in: bulk.deadLetterIds }, status: DeadLetterStatus.REPLAYED },
+        }),
+      ).toBe(205);
+      expect(
+        await prisma.deadLetter.count({
+          where: { id: { in: bulk.deadLetterIds }, status: DeadLetterStatus.OPEN },
+        }),
+      ).toBe(0);
+      expect(await replayAllDeadLetters(prisma, userId)).toEqual({
+        replayedCount: 0,
+        skippedPausedCount: 0,
+      });
+    },
+    30_000,
+  );
+
   it("serializes double-clicks and concurrent single/all replays into one rerun per dead letter", async () => {
     const userId = `obs-race-${randomUUID()}`;
     createdUserIds.push(userId);

@@ -150,9 +150,19 @@ export interface ReplayAllResult {
   skippedPausedCount: number;
 }
 
+const REPLAY_ALL_BATCH_SIZE = 100;
+
 /**
  * Replays all OPEN dead letters belonging to ACTIVE endpoints for this tenant.
  * Disabled/auto-disabled endpoints are skipped (never cancelled).
+ *
+ * The eligible rows are read once, at the start. A replayed delivery that fails
+ * again while this call is still running creates a new dead letter, which is
+ * left for a later call instead of being replayed in a loop.
+ *
+ * Rows are processed with one short transaction per batch. Each row is still
+ * claimed via status = OPEN so concurrent replay-all / replay-one calls cannot
+ * double-increment a delivery.
  */
 export async function replayAllDeadLetters(
   prisma: PrismaClient,
@@ -161,59 +171,68 @@ export async function replayAllDeadLetters(
 ): Promise<ReplayAllResult> {
   await assertUserCanMutate(prisma, userId);
 
-  const openRows = await prisma.deadLetter.findMany({
+  const skippedPausedCount = await prisma.deadLetter.count({
     where: {
       status: DeadLetterStatus.OPEN,
-      delivery: { event: { userId } },
-    },
-    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-    include: {
       delivery: {
-        include: {
-          endpoint: { select: { status: true } },
+        event: { userId },
+        endpoint: {
+          status: { in: [EndpointStatus.DISABLED, EndpointStatus.AUTO_DISABLED] },
         },
       },
     },
   });
 
-  const eligible = openRows.filter(
-    (row) => row.delivery.endpoint.status === EndpointStatus.ACTIVE,
-  );
-  const skippedPausedCount = openRows.length - eligible.length;
-
-  if (eligible.length === 0) {
-    return { replayedCount: 0, skippedPausedCount };
-  }
+  const eligible = await prisma.deadLetter.findMany({
+    where: {
+      status: DeadLetterStatus.OPEN,
+      delivery: {
+        event: { userId },
+        endpoint: { status: EndpointStatus.ACTIVE },
+      },
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    select: { id: true, deliveryId: true },
+  });
 
   let replayedCount = 0;
-  await prisma.$transaction(async (tx) => {
-    for (const row of eligible) {
-      const claimed = await tx.deadLetter.updateMany({
-        where: { id: row.id, status: DeadLetterStatus.OPEN },
-        data: {
-          status: DeadLetterStatus.REPLAYED,
-          replayedAt: now,
-          replayedByUserId: userId,
-        },
-      });
-      if (claimed.count === 0) continue;
 
-      await tx.delivery.update({
-        where: { id: row.deliveryId },
-        data: {
-          status: DeliveryStatus.PENDING,
-          runNumber: { increment: 1 },
-          replayCount: { increment: 1 },
-          attemptCount: 0,
-          nextAttemptAt: now,
-          enqueuedAt: null,
-          lastError: null,
-          completedAt: null,
-        },
-      });
-      replayedCount += 1;
-    }
-  });
+  for (let start = 0; start < eligible.length; start += REPLAY_ALL_BATCH_SIZE) {
+    const batch = eligible.slice(start, start + REPLAY_ALL_BATCH_SIZE);
+
+    replayedCount += await prisma.$transaction(async (tx) => {
+      let count = 0;
+
+      for (const row of batch) {
+        const claimed = await tx.deadLetter.updateMany({
+          where: { id: row.id, status: DeadLetterStatus.OPEN },
+          data: {
+            status: DeadLetterStatus.REPLAYED,
+            replayedAt: now,
+            replayedByUserId: userId,
+          },
+        });
+        if (claimed.count === 0) continue;
+
+        await tx.delivery.update({
+          where: { id: row.deliveryId },
+          data: {
+            status: DeliveryStatus.PENDING,
+            runNumber: { increment: 1 },
+            replayCount: { increment: 1 },
+            attemptCount: 0,
+            nextAttemptAt: now,
+            enqueuedAt: null,
+            lastError: null,
+            completedAt: null,
+          },
+        });
+        count += 1;
+      }
+
+      return count;
+    });
+  }
 
   return { replayedCount, skippedPausedCount };
 }
