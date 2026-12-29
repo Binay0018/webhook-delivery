@@ -1,8 +1,10 @@
 import Link from "next/link";
 import { EndpointStatus } from "@/generated/prisma/client";
+import { MetricsGrid } from "@/components/dashboard/metrics-grid";
 import { requireDashboardUser } from "@/lib/auth-session";
 import { getPrisma } from "@/lib/db";
 import { listEndpoints } from "@/lib/endpoints/service";
+import { getTenantMetrics } from "@/lib/observability/service";
 
 export const dynamic = "force-dynamic";
 
@@ -10,21 +12,28 @@ export default async function DashboardPage() {
   const user = await requireDashboardUser();
   const prisma = getPrisma();
 
-  const [endpointCount, activeEndpointCount, disabledEndpointCount, activeApiKeyCount, recentEndpoints] =
-    await Promise.all([
-      prisma.endpoint.count({ where: { userId: user.id } }),
-      prisma.endpoint.count({
-        where: { userId: user.id, status: EndpointStatus.ACTIVE },
-      }),
-      prisma.endpoint.count({
-        where: {
-          userId: user.id,
-          status: { in: [EndpointStatus.DISABLED, EndpointStatus.AUTO_DISABLED] },
-        },
-      }),
-      prisma.apiKey.count({ where: { userId: user.id, revokedAt: null } }),
-      listEndpoints(prisma, user.id),
-    ]);
+  const [
+    endpointCount,
+    activeEndpointCount,
+    disabledEndpointCount,
+    activeApiKeyCount,
+    recentEndpoints,
+    metrics,
+  ] = await Promise.all([
+    prisma.endpoint.count({ where: { userId: user.id } }),
+    prisma.endpoint.count({
+      where: { userId: user.id, status: EndpointStatus.ACTIVE },
+    }),
+    prisma.endpoint.count({
+      where: {
+        userId: user.id,
+        status: { in: [EndpointStatus.DISABLED, EndpointStatus.AUTO_DISABLED] },
+      },
+    }),
+    prisma.apiKey.count({ where: { userId: user.id, revokedAt: null } }),
+    listEndpoints(prisma, user.id),
+    getTenantMetrics(prisma, user.id),
+  ]);
 
   const stats = [
     {
@@ -62,6 +71,8 @@ export default async function DashboardPage() {
           revoking are disabled.
         </div>
       ) : null}
+
+      <MetricsGrid metrics={metrics} />
 
       <section className="grid gap-4 sm:grid-cols-2">
         {stats.map((stat) => (

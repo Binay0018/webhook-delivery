@@ -13,6 +13,7 @@ import {
   WEBHOOK_TIMESTAMP_HEADER,
 } from "@/lib/delivery/signature";
 import { notFoundError, parseInput } from "@/lib/errors";
+import { assertUserCanMutate } from "@/lib/tenancy";
 
 const DEFAULT_TIMEOUT_DELAY_MS = 6_000;
 
@@ -52,6 +53,7 @@ export interface UpdateDemoReceiverModeInput {
 }
 
 export async function updateDemoReceiverMode(input: UpdateDemoReceiverModeInput) {
+  await assertUserCanMutate(input.prisma, input.userId);
   const parsed = parseInput(updateDemoReceiverModeSchema, input.body);
 
   const endpoint = await input.prisma.endpoint.findFirst({

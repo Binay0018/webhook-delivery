@@ -56,6 +56,12 @@ export default function HomePage() {
           >
             Open dashboard
           </Link>
+          <Link
+            href="/demo"
+            className="rounded-xl border border-amber-400/40 bg-amber-400/10 px-5 py-3 text-sm font-semibold text-amber-200 transition hover:border-amber-300/60"
+          >
+            View live demo
+          </Link>
         </div>
 
         <dl className="mt-12 grid gap-4 sm:grid-cols-2">

@@ -53,7 +53,7 @@ export async function withApiAuth(
     if (!user) {
       throw new AppError(401, "unauthorized", "Authentication required.");
     }
-    if (user.isDemo) {
+    if (user.isDemo && MUTATING_METHODS.has(request.method.toUpperCase())) {
       throw new AppError(403, "demo_read_only", "Demo accounts are read-only.");
     }
 
