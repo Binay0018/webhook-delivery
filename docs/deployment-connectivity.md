@@ -189,17 +189,18 @@ Web/Vercel must not have `REDIS_URL` set. The web environment parser ignores it 
 | Variable | Vercel web | Railway worker | Notes |
 | --- | --- | --- | --- |
 | `NODE_ENV` | `production` | `production` | `APP_URL` must be HTTPS in production. |
-| `APP_URL` | public HTTPS origin | not needed | Better Auth `baseURL`/trusted origin. |
-| `DATABASE_URL` | Railway public TLS URL | Railway private URL | Different network paths, same database. |
+| `APP_URL` | public HTTPS origin | public HTTPS origin | Better Auth `baseURL`/trusted origin; the shared worker env schema also requires it. |
+| `DATABASE_URL` | Railway public TLS URL (`sslmode=require`) | Railway private URL | Different network paths, same database. |
 | `DATABASE_POOL_MAX` | `3` | `10` | Tune to Railway limits. |
-| `REDIS_URL` | **do not set** | `redis://…@redis.railway.internal:6379` | Worker-only; web schema has no Redis field. |
-| `BETTER_AUTH_SECRET` | required (min 32 chars) | not needed | Generate with `openssl rand -hex 32`. |
+| `REDIS_URL` | **do not set** | `redis://…@redis.railway.internal:6379` | Worker-only; web schema has no Redis field. Official Redis image with `/data` volume, `appendonly yes`, `maxmemory-policy noeviction`, and `CONFIG GET` allowed. |
+| `BETTER_AUTH_SECRET` | required (min 32 chars) | required (min 32 chars) | Shared env schema; generate with `openssl rand -hex 32` and use the same value on both services. |
 | `ENCRYPTION_KEY` | required | required | Base64 32 bytes (`openssl rand -base64 32`). Web encrypts new secrets; worker decrypts for signing. Same value in both. |
 | `SIGNING_SECRET_OVERLAP_HOURS` | `24` (0–720) | same | Rotation overlap; 0 is valid. |
 | `ALLOW_LOCALHOST_WEBHOOKS` | `false` | `false` | Env validation rejects `true` in production. |
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
 | `DELIVERY_*`, `SWEEPER_*`, `WORKER_*` | ignored | set | Retry/sweeper/worker tuning. |
+| `PORT` | platform-managed | `3001` | Railway health-check port; worker binds `/healthz` to `PORT` when set, otherwise `WORKER_HEALTH_PORT`. |
 | `AWS_REGION`, `S3_BUCKET` | not needed | set in Phase 7 | Phase 3 stores payloads inline; later S3 offload uses IAM role over static keys. |
 
 Removed from the design: `INTERNAL_ENQUEUE_SECRET` (the HTTPS bridge no longer exists) and any Vercel Redis variables.

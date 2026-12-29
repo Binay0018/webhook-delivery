@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+
+FROM node:24-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json prisma7.config.ts ./
+COPY prisma ./prisma
+# The root postinstall runs `prisma generate`, but the prisma CLI is a
+# devDependency. Install production dependencies without lifecycle scripts,
+# add only the runtime TypeScript runner, then generate the client explicitly.
+RUN npm ci --omit=dev --ignore-scripts \
+  && npm install --no-save --no-audit --no-fund tsx@4.23.16 \
+  && npx --yes prisma@7.10.1 generate
+
+FROM node:24-alpine AS runner
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV WORKER_HEALTH_PORT=3001
+
+RUN addgroup -g 1001 -S nodejs && adduser -S worker -u 1001
+
+COPY --from=deps --chown=worker:nodejs /app/node_modules ./node_modules
+COPY --chown=worker:nodejs package.json tsconfig.json prisma7.config.ts ./
+COPY --chown=worker:nodejs prisma ./prisma
+COPY --chown=worker:nodejs src ./src
+# The generated Prisma client is gitignored, so copy it from the deps stage
+# after copying src (a clean checkout does not contain it).
+COPY --from=deps --chown=worker:nodejs /app/src/generated/prisma ./src/generated/prisma
+
+USER worker
+
+EXPOSE 3001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "const port = process.env.PORT || process.env.WORKER_HEALTH_PORT || '3001'; fetch('http://127.0.0.1:' + port + '/healthz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["./node_modules/.bin/tsx", "src/worker/index.ts"]

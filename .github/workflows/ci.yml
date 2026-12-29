@@ -54,6 +54,9 @@ jobs:
           docker compose exec -T postgres createdb -U webhook webhook_delivery_test
           npm run db:deploy
 
+      - name: Prisma schema validate
+        run: npx prisma validate --config prisma7.config.ts
+
       - name: Lint
         run: npm run lint
 
@@ -65,6 +68,22 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - name: Validate production Docker Compose config
+        env:
+          POSTGRES_PASSWORD: ci-placeholder-pg-password
+          REDIS_PASSWORD: ci-placeholder-redis-password
+          APP_URL: https://example.com
+          DATABASE_URL: postgresql://webhook:ci@postgres:5432/webhook_delivery
+          REDIS_URL: redis://default:ci@redis:6379
+          ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+          BETTER_AUTH_SECRET: ci-only-placeholder-better-auth-secret-0123456789abcdef
+        run: docker compose -f docker-compose.prod.yml config --quiet
+
+      - name: Build production Docker images
+        run: |
+          docker build -t webhook-delivery-web:ci .
+          docker build -f Dockerfile.worker -t webhook-delivery-worker:ci .
 
       - name: Stop containers
         if: always()

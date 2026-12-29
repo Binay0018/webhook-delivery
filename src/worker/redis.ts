@@ -14,6 +14,9 @@ export function createRedisConnection(redisUrl: string): Redis {
   return new Redis(redisUrl, {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
+    // Dual-stack lookup; required for legacy Railway private networks that
+    // publish AAAA-only records for *.railway.internal.
+    family: 0,
   });
 }
 

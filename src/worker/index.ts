@@ -30,8 +30,9 @@ async function main(): Promise<void> {
   await assertRedisConfig(queueRedis);
 
   const queue = createDeliveryQueue(queueRedis);
+  const healthPort = env.PORT ?? env.WORKER_HEALTH_PORT;
   const healthServer = startWorkerHealthServer({
-    port: env.WORKER_HEALTH_PORT,
+    port: healthPort,
     prisma,
     redis: queueRedis,
   });
@@ -118,7 +119,7 @@ async function main(): Promise<void> {
 
   logger.info("worker_started", {
     concurrency: env.WORKER_CONCURRENCY,
-    healthPort: env.WORKER_HEALTH_PORT,
+    healthPort,
     sweeperIntervalMs: env.SWEEPER_INTERVAL_MS,
   });
 

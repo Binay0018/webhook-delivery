@@ -39,6 +39,7 @@ describe("worker health server", () => {
       for (const path of ["/healthz", "/health"]) {
         const res = await fetch(`${baseUrl}${path}`);
         expect(res.status).toBe(200);
+        expect(res.headers.get("cache-control")).toBe("no-store");
         expect(await res.json()).toEqual({ ok: true, postgres: "ok", redis: "ok" });
       }
     } finally {
@@ -46,12 +47,13 @@ describe("worker health server", () => {
     }
   });
 
-  it("returns 503 when PostgreSQL or Redis is unhealthy", async () => {
+  it("returns a generic 503 when PostgreSQL or Redis is unhealthy", async () => {
     const dbDown = await startServer({ dbOk: false });
     try {
       const res = await fetch(`${dbDown.baseUrl}/healthz`);
       expect(res.status).toBe(503);
-      expect(await res.json()).toEqual({ ok: false, error: "postgres down" });
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(await res.json()).toEqual({ ok: false, error: "unhealthy" });
     } finally {
       await closeServer(dbDown.server);
     }
@@ -60,10 +62,7 @@ describe("worker health server", () => {
     try {
       const res = await fetch(`${redisDown.baseUrl}/healthz`);
       expect(res.status).toBe(503);
-      expect(await res.json()).toEqual({
-        ok: false,
-        error: "Unexpected Redis PING response: LOADING",
-      });
+      expect(await res.json()).toEqual({ ok: false, error: "unhealthy" });
     } finally {
       await closeServer(redisDown.server);
     }

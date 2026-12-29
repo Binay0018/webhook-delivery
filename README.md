@@ -495,9 +495,9 @@ It rejects empty IDs, IDs containing `:`, and non-positive/non-integer run numbe
 ## Testing
 
 ```bash
-npm run test:unit        # 87 tests: job ID, backoff, env, crypto, webhook URL, RTL homepage
-npm run test:integration # 26 tests: sweeper, seed, API keys, endpoints, auth linking/Origin, event ingestion
-npm test                 # 113 tests across 12 suites
+npm run test:unit        # 94 tests across 9 suites: job ID, backoff, env, crypto, signatures, SSRF fetch, security headers, webhook URL, RTL homepage
+npm run test:integration # 38 tests across 10 suites: sweeper, seed, API keys, endpoints, auth linking/Origin, event ingestion, origin guard, worker delivery, demo receiver, observability/replay
+npm test                 # 132 tests across 19 suites
 ```
 
 Integration tests require PostgreSQL and Redis from Docker Compose and a valid `.env` (including the Phase 2 secrets). They use real Prisma/PostgreSQL, real Redis/BullMQ in the sweeper tests, and unique test users that are cleaned up after each test:
@@ -530,7 +530,7 @@ Expected results:
 - `npm ci` completes without peer dependency warnings.
 - Both migrations are applied or up to date; both seed runs print identical summaries.
 - ESLint, TypeScript, and production build exit 0. Build route table includes `/`, `/sign-in`, `/dashboard`, `/dashboard/endpoints`, `/dashboard/api-keys`, `/api/auth/[...all]`, `/api/api-keys` (+ revoke), `/api/endpoints` (+ id, disable, enable, secrets/rotate), and `/api/events`.
-- All 113 tests across 12 suites pass.
+- All 132 tests across 19 suites pass.
 - `npm audit --omit=dev` reports `found 0 vulnerabilities`.
 - Next.js web output does not import `ioredis`/`bullmq` or read `REDIS_URL`.
 
@@ -567,4 +567,40 @@ Full topology, TLS, credentials, connection budgets, Redis configuration, outbox
 
 Phase 3 ends here. Implemented across Phases 1–3: Better Auth OAuth with verified-email account linking and Origin checks, session-protected dashboard, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing secrets with rotation overlap, PostgreSQL outbox column/migration, Redis-free web boundary, and `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB limit, tenant-scoped idempotency including concurrent races, transactional fan-out to all tenant endpoints, and inline payload storage until Phase 7.
 
-Not yet implemented: S3 payload offload (Phase 7), worker outbox dispatcher runner (about 1s), BullMQ delivery worker, HMAC signing/send-time SSRF pinning, retry scheduling, dead-letter creation/replay, automatic 5-failure auto-disable transition, periodic leader-locked sweeper runner, demo receiver, metrics endpoints, k6 load tests. Recorded for the worker phase: the outbox dispatcher and sweeper share one remove-completed/failed-then-add job helper.
+Not yet implemented: S3 payload offload (Phase 7), automatic 5-failure auto-disable transition and per-customer rate limiting (Phase 8), and k6 load tests / OpenAPI docs (Phase 9).
+
+## Phase 6: Production Dockerization & Hardening
+
+- **Dockerfiles:**
+  - `Dockerfile` — multi-stage Node 24 Alpine build for the Next.js standalone server, running as non-root `nextjs` (`UID 1001`) with `HEALTHCHECK` against `GET /api/health`.
+  - `Dockerfile.worker` — production BullMQ worker image running as non-root `worker` (`UID 1001`) with `HEALTHCHECK` against `GET /healthz` on `WORKER_HEALTH_PORT` (`3001`).
+  - `.dockerignore` — excludes `.env*`, `node_modules`, `.next`, `tests`, and build artifacts.
+- **Production Compose (`docker-compose.prod.yml`):**
+  - Internal bridge network with no host-exposed PostgreSQL or Redis ports.
+  - Persistent volumes for PostgreSQL 18 and Redis 8.10.5 (`--appendonly yes`, `--maxmemory-policy noeviction`), healthchecks, `restart: unless-stopped`, `stop_grace_period: 30s` on the worker, and bounded `json-file` log rotation.
+- **Security headers & correlation:** `next.config.ts` sets `output: "standalone"`, `poweredByHeader: false`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `X-DNS-Prefetch-Control: off`, and `Permissions-Policy`. `apiErrorResponse` logs unexpected errors via `createLogger("api")` with `x-request-id` correlation.
+- **Health endpoints:**
+  - Web: `GET /api/health` (PostgreSQL `SELECT 1` only — never Redis).
+  - Worker: `GET :3001/healthz` (PostgreSQL `SELECT 1` + Redis `PING`).
+- **Build & validate locally (PowerShell):**
+  ```powershell
+  npx prisma validate --config prisma7.config.ts
+  docker build -t webhook-delivery-web:local .
+  docker build -f Dockerfile.worker -t webhook-delivery-worker:local .
+  docker compose -f docker-compose.prod.yml config --quiet
+  ```
+- **Secret rotation:** Rotate `BETTER_AUTH_SECRET` to invalidate existing sessions. Rotate `ENCRYPTION_KEY` only via a planned re-encryption migration over `EndpointSecret.secretCiphertext`. Rotate webhook signing secrets via `POST /api/endpoints/:id/secrets/rotate` with configurable `SIGNING_SECRET_OVERLAP_HOURS`.
+
+## Phase 4 & 5 features
+
+- **Worker delivery pipeline (`src/worker/`):**
+  - 1s PostgreSQL outbox dispatcher (`dispatchDueDeliveries`) and 30s Redis leader-locked sweeper (`acquireLeaderLock` + `sweepOverdueDeliveries`) sharing `ensureDeliveryJob`.
+  - HMAC-SHA256 signing (`X-Webhook-Id`, `X-Webhook-Timestamp`, `X-Webhook-Signature` with `v1=` for all unexpired secrets) and send-time DNS resolution + IP pinning (`sendPinnedWebhookRequest`, 5s timeout, no redirects, truncated response snippets).
+  - Attempts logged to `DeliveryAttempt` before sending (stale `PENDING` attempts marked `FAILED` on next run), full-jitter retries via BullMQ `moveToDelayed` + `DelayedError`, and `DeadLetter` creation on exhaustion or SSRF block.
+  - Worker health server (`GET /healthz` on `WORKER_HEALTH_PORT`) and web health check (`GET /api/health`, PostgreSQL-only).
+  - PostgreSQL-backed demo receiver (`POST /api/demo/receiver/[endpointId]`) and session-protected mode toggle (`PATCH /api/demo/receiver/[endpointId]`).
+- **Observability, Dead-Letter Replay & Read-Only Demo:**
+  - `GET /api/metrics`: `queueDepth`, `pausedCount`, `successRate`, `p95LatencyMs`, `openDeadLetterCount`.
+  - `GET /api/deliveries` & `GET /api/deliveries/[id]`: filterable delivery history and per-attempt inspection.
+  - `GET /api/dead-letters`, `POST /api/dead-letters/[id]/replay`, `POST /api/dead-letters/replay-all`: transactional replay for `ACTIVE` endpoints (`enqueuedAt = null`, `runNumber` incremented).
+  - Dashboard views (`/dashboard`, `/dashboard/deliveries`, `/dashboard/dead-letters`) and public read-only `/demo` view backed by seeded `demo-user` data.

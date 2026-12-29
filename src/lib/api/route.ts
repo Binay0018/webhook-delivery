@@ -1,8 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { getAuth } from "@/lib/auth";
 import { getPrisma } from "@/lib/db";
 import { getServerEnv } from "@/lib/env";
 import { AppError } from "@/lib/errors";
+import { createLogger } from "@/lib/logger";
+
+const apiLogger = createLogger("api");
 
 export interface ApiUser {
   id: string;
@@ -88,17 +92,26 @@ export async function readJsonBody(request: Request): Promise<unknown> {
   }
 }
 
-export function apiErrorResponse(error: unknown): NextResponse {
+export function getRequestId(request: Request): string {
+  const existing = request.headers.get("x-request-id")?.trim();
+  return existing && existing.length <= 128 ? existing : randomUUID();
+}
+
+export function apiErrorResponse(error: unknown, requestId?: string): NextResponse {
   if (error instanceof AppError) {
-    return NextResponse.json(
+    const res = NextResponse.json(
       { error: { code: error.code, message: error.message } },
       { status: error.status },
     );
+    if (requestId) res.headers.set("x-request-id", requestId);
+    return res;
   }
 
-  console.error("Unhandled API route error", error);
-  return NextResponse.json(
+  apiLogger.error("unhandled_api_error", { requestId, error });
+  const res = NextResponse.json(
     { error: { code: "internal_error", message: "Unexpected server error." } },
     { status: 500 },
   );
+  if (requestId) res.headers.set("x-request-id", requestId);
+  return res;
 }

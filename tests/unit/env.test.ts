@@ -188,4 +188,14 @@ describe("parseWorkerEnv", () => {
     });
     expect(tls.REDIS_URL.startsWith("rediss://")).toBe(true);
   });
+
+  test("accepts PORT as the worker health-check port override", () => {
+    const env = parseWorkerEnv({
+      ...MINIMAL_ENV,
+      REDIS_URL: "redis://default:secret@redis.railway.internal:6379",
+      PORT: "8080",
+    });
+    expect(env.PORT).toBe(8080);
+    expect(env.WORKER_HEALTH_PORT).toBe(3001);
+  });
 });

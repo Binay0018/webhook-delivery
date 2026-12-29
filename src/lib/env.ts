@@ -64,6 +64,12 @@ export const envSchema = z
     SWEEPER_BATCH_SIZE: z.coerce.number().int().min(1).max(1_000).default(100),
     WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(10),
     WORKER_HEALTH_PORT: z.coerce.number().int().min(1).max(65_535).default(3001),
+    // Railway injects PORT for health checks; the worker binds its probe server
+    // to PORT when present, otherwise WORKER_HEALTH_PORT (Compose/local default).
+    PORT: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1).max(65_535).optional(),
+    ),
 
     // Required in Phase 2: Better Auth sessions and signing-secret encryption.
     ENCRYPTION_KEY: z
