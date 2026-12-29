@@ -200,6 +200,94 @@ describe("Endpoint service", () => {
     );
   });
 
+  test("validates event-type subscriptions and persists create/update changes", async () => {
+    const created = await createEndpoint({
+      prisma,
+      userId: userA,
+      encryptionKey: ENCRYPTION_KEY,
+      urlOptions: DEV_URL_OPTIONS,
+      input: {
+        name: "Subscribed",
+        url: "https://example.com/hooks/subscribed",
+        eventTypes: ["order.created", " invoice.paid "],
+      },
+    });
+    expect(created.endpoint.eventTypes).toEqual(["order.created", "invoice.paid"]);
+
+    const updated = await updateEndpoint({
+      prisma,
+      userId: userA,
+      endpointId: created.endpoint.id,
+      encryptionKey: ENCRYPTION_KEY,
+      urlOptions: DEV_URL_OPTIONS,
+      input: { eventTypes: ["invoice.paid"] },
+    });
+    expect(updated.eventTypes).toEqual(["invoice.paid"]);
+
+    // An empty array resets the endpoint to receiving all event types.
+    const cleared = await updateEndpoint({
+      prisma,
+      userId: userA,
+      endpointId: created.endpoint.id,
+      encryptionKey: ENCRYPTION_KEY,
+      urlOptions: DEV_URL_OPTIONS,
+      input: { eventTypes: [] },
+    });
+    expect(cleared.eventTypes).toEqual([]);
+
+    for (const eventTypes of [
+      ["order created"],
+      [""],
+      ["order.created", "order.created"],
+      Array.from({ length: 51 }, (_, index) => `event.${index}`),
+    ]) {
+      await expectAppError(
+        createEndpoint({
+          prisma,
+          userId: userA,
+          encryptionKey: ENCRYPTION_KEY,
+          urlOptions: DEV_URL_OPTIONS,
+          input: {
+            name: "Invalid subscription",
+            url: "https://example.com/hooks/invalid-subscription",
+            eventTypes,
+          },
+        }),
+        422,
+        "validation_error",
+      );
+    }
+
+    await expectAppError(
+      createEndpoint({
+        prisma,
+        userId: userA,
+        encryptionKey: ENCRYPTION_KEY,
+        urlOptions: DEV_URL_OPTIONS,
+        input: {
+          name: "Non-array subscription",
+          url: "https://example.com/hooks/non-array",
+          eventTypes: "order.created",
+        },
+      }),
+      422,
+      "validation_error",
+    );
+
+    await expectAppError(
+      updateEndpoint({
+        prisma,
+        userId: userA,
+        endpointId: created.endpoint.id,
+        encryptionKey: ENCRYPTION_KEY,
+        urlOptions: DEV_URL_OPTIONS,
+        input: { eventTypes: ["bad type"] },
+      }),
+      422,
+      "validation_error",
+    );
+  });
+
   test("validates URLs and names, allows loopback only with dev opt-in, and blocks demo mutations", async () => {
     for (const url of [
       "http://example.com/hook",

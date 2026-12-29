@@ -103,10 +103,12 @@ function decodeJsonBody(bodyBytes: Uint8Array<ArrayBuffer>): unknown {
  *   - same hash  -> return the existing event (202 replay, no new deliveries)
  *   - other hash -> 409 conflict
  *
- * All matching endpoints for the tenant are fanned out, including DISABLED and
- * AUTO_DISABLED endpoints. Those deliveries are PENDING rows with
- * enqueuedAt = null; the worker treats them as paused until re-enabled because
- * dispatch filters on Endpoint.status = ACTIVE.
+ * All matching endpoints for the tenant are fanned out: an endpoint with an
+ * empty eventTypes array receives every event type, otherwise it must include
+ * the event's type. Matching includes DISABLED and AUTO_DISABLED endpoints.
+ * Those deliveries are PENDING rows with enqueuedAt = null; the worker treats
+ * them as paused until re-enabled because dispatch filters on
+ * Endpoint.status = ACTIVE.
  */
 export async function ingestEvent(
   options: IngestEventOptions,
@@ -149,7 +151,13 @@ export async function ingestEvent(
       });
 
       const endpoints = await tx.endpoint.findMany({
-        where: { userId },
+        where: {
+          userId,
+          OR: [
+            { eventTypes: { isEmpty: true } },
+            { eventTypes: { has: parsedBody.type } },
+          ],
+        },
         orderBy: { id: "asc" },
         select: { id: true },
       });

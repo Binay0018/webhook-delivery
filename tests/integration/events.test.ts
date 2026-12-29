@@ -83,6 +83,7 @@ async function createEndpoint(
   userId: string,
   status: EndpointStatus = EndpointStatus.ACTIVE,
   name = "Webhook",
+  eventTypes?: string[],
 ): Promise<{ id: string; status: EndpointStatus }> {
   const now = new Date();
   return prisma.endpoint.create({
@@ -91,6 +92,7 @@ async function createEndpoint(
       name: `${name} ${randomUUID().slice(0, 8)}`,
       url: `https://example.com/hooks/${randomUUID()}`,
       status,
+      ...(eventTypes !== undefined ? { eventTypes } : {}),
       ...(status !== EndpointStatus.ACTIVE
         ? {
             disabledAt: now,
@@ -227,6 +229,39 @@ describe("POST /api/events", () => {
       where: { id: createdKey.apiKey.id },
     });
     expect(usedKey.lastUsedAt).not.toBeNull();
+  });
+
+  test("fans out only to endpoints subscribed to the event type", async () => {
+    const createdKey = await createApiKey(prisma, userA, { name: "Subscriptions key" });
+    const orders = await createEndpoint(userA, EndpointStatus.ACTIVE, "Orders", [
+      "order.created",
+    ]);
+    const invoices = await createEndpoint(userA, EndpointStatus.ACTIVE, "Invoices", [
+      "invoice.paid",
+    ]);
+
+    const response = await ingestEventPOST(
+      eventRequest({
+        apiKey: createdKey.secret,
+        idempotencyKey: `idem-${randomUUID()}`,
+        body: eventBody("ord_subscription_1"),
+      }) as never,
+    );
+    expect(response.status).toBe(202);
+
+    const payload = (await response.json()) as {
+      event: { id: string; deliveryCount: number };
+    };
+    expect(payload.event.deliveryCount).toBe(1);
+
+    const deliveries = await prisma.delivery.findMany({
+      where: { eventId: payload.event.id },
+      select: { endpointId: true },
+    });
+    expect(deliveries).toEqual([{ endpointId: orders.id }]);
+    expect(
+      deliveries.some((delivery) => delivery.endpointId === invoices.id),
+    ).toBe(false);
   });
 
   test("replays identical requests with 202 + Idempotent-Replayed and rejects a differing body with 409", async () => {
@@ -430,6 +465,27 @@ describe("POST /api/events", () => {
     expect(await prisma.event.count({ where: { userId: demoUser } })).toBe(0);
   });
 
+  test("requires an Idempotency-Key header", async () => {
+    const createdKey = await createApiKey(prisma, userA, { name: "No idempotency key" });
+
+    const response = await ingestEventPOST(
+      eventRequest({
+        apiKey: createdKey.secret,
+        idempotencyKey: null,
+        body: eventBody("ord_missing_idempotency"),
+      }) as never,
+    );
+
+    expect(response.status).toBe(422);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "validation_error",
+        message: "Idempotency-Key header is required.",
+      },
+    });
+    expect(await prisma.event.count({ where: { userId: userA } })).toBe(0);
+  });
+
   test("enforces the 256 KiB raw-body limit with 413 and stores an exact-limit payload inline", async () => {
     const createdKey = await createApiKey(prisma, userA, { name: "Limit key" });
     await createEndpoint(userA);
@@ -473,6 +529,58 @@ describe("POST /api/events", () => {
     expect(stored.payload).not.toBeNull();
     expect(stored.payloadS3Key).toBeNull();
     expect((stored.payload as Uint8Array).byteLength).toBe(MAX_EVENT_BODY_BYTES);
+  });
+
+  test("aborts an oversized chunked stream with no Content-Length header", async () => {
+    const createdKey = await createApiKey(prisma, userA, { name: "Stream limit key" });
+    await createEndpoint(userA);
+
+    const chunkSize = 64 * 1024;
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 10) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const request = new Request("http://localhost:3000/api/events", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${createdKey.secret}`,
+        "content-type": "application/json",
+        "idempotency-key": `idem-${randomUUID()}`,
+      },
+      body: stream,
+      duplex: "half",
+    } as RequestInit & { duplex: "half" });
+
+    expect(request.headers.get("content-length")).toBeNull();
+
+    const response = await ingestEventPOST(request as never);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "payload_too_large",
+        message: "Request body exceeds the 256 KiB limit.",
+      },
+    });
+
+    // Four 64 KiB chunks are exactly 256 KiB; the fifth crosses the limit and
+    // cancels the stream instead of draining it (one extra pull can be
+    // prefetched by the stream's default highWaterMark).
+    expect(pulls).toBeGreaterThanOrEqual(5);
+    expect(pulls).toBeLessThanOrEqual(6);
+    expect(cancelled).toBe(true);
+    expect(await prisma.event.count({ where: { userId: userA } })).toBe(0);
   });
 
   test("keeps idempotency keys tenant-scoped and accepts events when a tenant has no endpoints", async () => {

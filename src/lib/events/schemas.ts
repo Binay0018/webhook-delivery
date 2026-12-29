@@ -47,6 +47,9 @@ export const ingestEventBodySchema = z
 export type IngestEventBody = z.infer<typeof ingestEventBodySchema>;
 
 export function parseIdempotencyKey(value: string | null | undefined): string {
+  if (value === null || value === undefined) {
+    throw validationError("Idempotency-Key header is required.");
+  }
   const result = idempotencyKeySchema.safeParse(value);
   if (!result.success) {
     const detail = result.error.issues[0]?.message ?? "Invalid Idempotency-Key header.";

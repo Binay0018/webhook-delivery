@@ -29,6 +29,7 @@ const endpointSelect = {
   name: true,
   url: true,
   status: true,
+  eventTypes: true,
   disabledAt: true,
   disabledReason: true,
   consecutiveFailures: true,
@@ -49,6 +50,8 @@ export interface EndpointDto {
   name: string;
   url: string;
   status: EndpointStatus;
+  /** Empty array means the endpoint receives every event type. */
+  eventTypes: string[];
   disabledAt: string | null;
   disabledReason: string | null;
   consecutiveFailures: number;
@@ -89,6 +92,7 @@ function toEndpointDto(row: EndpointRow): EndpointDto {
     name: row.name,
     url: row.url,
     status: row.status,
+    eventTypes: row.eventTypes,
     disabledAt: row.disabledAt ? row.disabledAt.toISOString() : null,
     disabledReason: row.disabledReason,
     consecutiveFailures: row.consecutiveFailures,
@@ -154,6 +158,7 @@ export async function createEndpoint(
         name: parsed.name,
         url,
         status: EndpointStatus.ACTIVE,
+        eventTypes: parsed.eventTypes ?? [],
         createdAt: now,
         updatedAt: now,
       },
@@ -194,6 +199,7 @@ export async function updateEndpoint(
     data: {
       ...(parsed.name !== undefined ? { name: parsed.name } : {}),
       ...(url !== undefined ? { url } : {}),
+      ...(parsed.eventTypes !== undefined ? { eventTypes: parsed.eventTypes } : {}),
       updatedAt: now,
     },
   });

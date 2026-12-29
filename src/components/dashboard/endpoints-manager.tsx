@@ -27,6 +27,17 @@ const statusLabels: Record<EndpointDto["status"], string> = {
   AUTO_DISABLED: "Auto-disabled",
 };
 
+function parseEventTypesInput(value: string): string[] {
+  return Array.from(
+    new Set(
+      value
+        .split(/[\s,]+/)
+        .map((eventType) => eventType.trim())
+        .filter((eventType) => eventType.length > 0),
+    ),
+  );
+}
+
 interface RevealedSecret {
   title: string;
   secret: string;
@@ -38,6 +49,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
   const [endpoints, setEndpoints] = useState<EndpointDto[]>(initialEndpoints);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
+  const [eventTypesInput, setEventTypesInput] = useState("");
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +58,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editUrl, setEditUrl] = useState("");
+  const [editEventTypes, setEditEventTypes] = useState("");
 
   function replaceEndpoint(updated: EndpointDto) {
     setEndpoints((current) =>
@@ -68,7 +81,11 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
 
     const result = await requestJson<CreatedEndpoint>("/api/endpoints", {
       method: "POST",
-      body: JSON.stringify({ name, url }),
+      body: JSON.stringify({
+        name,
+        url,
+        eventTypes: parseEventTypesInput(eventTypesInput),
+      }),
     });
     setCreating(false);
 
@@ -85,12 +102,14 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
     });
     setName("");
     setUrl("");
+    setEventTypesInput("");
   }
 
   function beginEdit(endpoint: EndpointDto) {
     setEditingId(endpoint.id);
     setEditName(endpoint.name);
     setEditUrl(endpoint.url);
+    setEditEventTypes(endpoint.eventTypes.join(", "));
     setError(null);
   }
 
@@ -102,7 +121,11 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
       `/api/endpoints/${endpointId}`,
       {
         method: "PATCH",
-        body: JSON.stringify({ name: editName, url: editUrl }),
+        body: JSON.stringify({
+          name: editName,
+          url: editUrl,
+          eventTypes: parseEventTypesInput(editEventTypes),
+        }),
       },
     );
     setBusyId(null);
@@ -196,7 +219,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
           Loopback targets are allowed only in non-production when{" "}
           <code className="font-mono text-sky-300">ALLOW_LOCALHOST_WEBHOOKS=true</code>.
         </p>
-        <form onSubmit={handleCreate} className="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_auto]">
+        <form onSubmit={handleCreate} className="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_auto]">
           <div>
             <label htmlFor="endpoint-name" className="sr-only">
               Endpoint name
@@ -228,6 +251,20 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
             />
           </div>
+          <div>
+            <label htmlFor="endpoint-event-types" className="sr-only">
+              Event types
+            </label>
+            <input
+              id="endpoint-event-types"
+              name="eventTypes"
+              value={eventTypesInput}
+              onChange={(event) => setEventTypesInput(event.target.value)}
+              maxLength={2048}
+              placeholder="Event types (blank = all events)"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+            />
+          </div>
           <button
             type="submit"
             disabled={creating}
@@ -236,6 +273,11 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
             {creating ? "Creating…" : "Create endpoint"}
           </button>
         </form>
+        <p className="mt-3 text-xs leading-5 text-slate-500">
+          Event types are comma- or space-separated (for example,{" "}
+          <code className="font-mono text-sky-300">order.created, invoice.paid</code>
+          ). Leave blank to receive every event type.
+        </p>
         {error ? (
           <p role="alert" className="mt-3 text-sm text-rose-300">
             {error}
@@ -273,7 +315,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         event.preventDefault();
                         void handleUpdate(endpoint.id);
                       }}
-                      className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_auto_auto]"
+                      className="grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,1fr)_auto_auto]"
                     >
                       <input
                         aria-label="Edit endpoint name"
@@ -290,6 +332,14 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         onChange={(event) => setEditUrl(event.target.value)}
                         required
                         maxLength={2048}
+                        className="rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 font-mono text-sm text-white outline-none focus:border-sky-400"
+                      />
+                      <input
+                        aria-label="Edit endpoint event types"
+                        value={editEventTypes}
+                        onChange={(event) => setEditEventTypes(event.target.value)}
+                        maxLength={2048}
+                        placeholder="Event types (blank = all events)"
                         className="rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 font-mono text-sm text-white outline-none focus:border-sky-400"
                       />
                       <button
@@ -328,6 +378,18 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         </div>
                         <p className="mt-2 font-mono text-sm break-all text-sky-200">
                           {endpoint.url}
+                        </p>
+                        <p className="mt-2 text-xs leading-5 text-slate-400">
+                          {endpoint.eventTypes.length === 0 ? (
+                            "Subscribes to all event types"
+                          ) : (
+                            <>
+                              Subscribes to{" "}
+                              <span className="font-mono text-sky-200">
+                                {endpoint.eventTypes.join(", ")}
+                              </span>
+                            </>
+                          )}
                         </p>
                         <p className="mt-2 text-xs text-slate-500">
                           Signing secret created{" "}
