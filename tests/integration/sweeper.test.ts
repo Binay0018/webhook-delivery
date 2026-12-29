@@ -14,6 +14,7 @@ import type Redis from "ioredis";
 import {
   DeliveryStatus,
   EndpointStatus,
+  type Prisma,
   type PrismaClient,
 } from "@/generated/prisma/client";
 import { buildDeliveryJobId } from "@/lib/delivery/job-id";
@@ -75,6 +76,7 @@ async function ensureUser(userId: string, isDemo = false): Promise<void> {
 interface DeliveryScenarioInput {
   userId?: string;
   endpointStatus?: EndpointStatus;
+  status?: DeliveryStatus;
   /** Omit to exercise the schema default now(). */
   nextAttemptAt?: Date;
 }
@@ -111,6 +113,7 @@ async function createDelivery(input: DeliveryScenarioInput = {}) {
     data: {
       eventId: event.id,
       endpointId: endpoint.id,
+      ...(input.status ? { status: input.status } : {}),
       ...(input.nextAttemptAt ? { nextAttemptAt: input.nextAttemptAt } : {}),
     },
   });
@@ -181,6 +184,9 @@ beforeAll(async () => {
   const env = getIntegrationEnv();
   redisUrl = env.redisUrl;
   prisma = createPrismaClient(env.databaseUrl, { maxConnections: 3 });
+  // Sweep counts must reflect only rows created by these tests; purge any
+  // leftover Delivery rows from earlier runs.
+  await prisma.delivery.deleteMany({});
   redisConnection = createRedisConnection(env.redisUrl);
   await redisConnection.ping();
   queue = createDeliveryQueue(redisConnection, queuePrefix);
@@ -188,6 +194,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await cleanupTestUsers();
+  // Drop any leftover Delivery rows so sweep counts are deterministic.
+  await prisma.delivery.deleteMany({});
   await ensureUser(testUserId, false);
   await queue.obliterate({ force: true });
 });
@@ -272,6 +280,40 @@ describe("sweeper recovery (DB-before-queue)", () => {
     expect(
       await prisma.deliveryAttempt.count({ where: { deliveryId: delivery.id } }),
     ).toBe(0);
+  });
+
+  test("skips a row that becomes ineligible between the page query and enqueue", async () => {
+    const { delivery } = await createDelivery({
+      nextAttemptAt: new Date(Date.now() - 120_000),
+    });
+
+    // Return the row as PENDING, then mark it SUCCEEDED, like a racing worker.
+    const racingPrisma = {
+      delivery: {
+        findMany: async (args: Prisma.DeliveryFindManyArgs) => {
+          const rows = await prisma.delivery.findMany(args);
+          await prisma.delivery.update({
+            where: { id: delivery.id },
+            data: { status: DeliveryStatus.SUCCEEDED },
+          });
+          return rows;
+        },
+        findFirst: (args: Prisma.DeliveryFindFirstArgs) =>
+          prisma.delivery.findFirst(args),
+      },
+    } as unknown as PrismaClient;
+
+    const result = await sweepOverdueDeliveries({
+      prisma: racingPrisma,
+      queue,
+      now: new Date(),
+      graceMs: 60_000,
+      batchSize: 10,
+    });
+
+    expect(result).toEqual({ scanned: 1, added: 0, replaced: 0, skipped: 1 });
+    const jobId = buildDeliveryJobId(delivery.id, delivery.runNumber);
+    expect(await queue.getJob(jobId)).toBeUndefined();
   });
 
   test.each(["completed", "failed"] as const)(
@@ -375,6 +417,61 @@ describe("sweeper recovery (DB-before-queue)", () => {
       });
       expect(row.status).toBe(DeliveryStatus.PENDING);
       expect(row.attemptCount).toBe(0);
+    }
+  });
+
+  test("never re-adds retained terminal jobs for non-pending or not-yet-due rows", async () => {
+    const overdueAt = new Date(Date.now() - 120_000);
+    const tooFreshAt = new Date(Date.now() - 30_000);
+
+    const scenarios = [
+      await createDelivery({
+        status: DeliveryStatus.SUCCEEDED,
+        nextAttemptAt: overdueAt,
+      }),
+      await createDelivery({
+        status: DeliveryStatus.DEAD_LETTER,
+        nextAttemptAt: overdueAt,
+      }),
+      await createDelivery({ nextAttemptAt: tooFreshAt }),
+    ];
+
+    const jobIds: string[] = [];
+    for (const scenario of scenarios) {
+      const jobId = buildDeliveryJobId(
+        scenario.delivery.id,
+        scenario.delivery.runNumber,
+      );
+      jobIds.push(jobId);
+      await queue.add(
+        DELIVERY_JOB_NAME,
+        { deliveryId: scenario.delivery.id, runNumber: scenario.delivery.runNumber },
+        {
+          ...DELIVERY_JOB_OPTIONS,
+          jobId,
+          removeOnComplete: false,
+          removeOnFail: false,
+        },
+      );
+      // Wait for this job to finish before adding the next one so the worker
+      // processes exactly the expected job each time.
+      await executeJobOnce(false);
+      await waitForJobState(jobId, "completed");
+    }
+
+    const result = await sweepOverdueDeliveries({
+      prisma,
+      queue,
+      now: new Date(),
+      graceMs: 60_000,
+      batchSize: 10,
+    });
+
+    expect(result).toEqual({ scanned: 0, added: 0, replaced: 0, skipped: 0 });
+    for (const jobId of jobIds) {
+      const job = await queue.getJob(jobId);
+      expect(job).toBeDefined();
+      expect(await job?.getState()).toBe("completed");
     }
   });
 

@@ -1,16 +1,14 @@
-import type { Queue } from "bullmq";
 import {
   DeliveryStatus,
   EndpointStatus,
   type Prisma,
   type PrismaClient,
 } from "@/generated/prisma/client";
-import { buildDeliveryJobId } from "@/lib/delivery/job-id";
-import { enqueueDeliveryJob, type DeliveryJobData } from "@/worker/queue";
+import { ensureDeliveryJob, type EnsureDeliveryJobQueue } from "@/worker/job-helper";
 
 export interface SweepOptions {
   prisma: PrismaClient;
-  queue: Pick<Queue<DeliveryJobData>, "getJob" | "add">;
+  queue: EnsureDeliveryJobQueue;
   /** Current time, injectable for tests. */
   now?: Date;
   /** Only rows overdue by at least this much are considered. */
@@ -33,56 +31,6 @@ interface Candidate {
 }
 
 /**
- * Ensures one overdue delivery has a usable BullMQ job.
- *
- * BullMQ ignores Queue.add() when a job with the same ID already exists, even
- * if that job is completed or failed and only retained for history. In that
- * case the stale job must be removed before the same ID can be re-added.
- *
- * Worker-phase note: when the outbox dispatcher is implemented, extract this
- * into one shared helper used by BOTH the dispatcher and sweeper (missing ->
- * add; completed/failed -> remove then add; other states -> skip). Do not
- * duplicate this logic in the dispatcher.
- */
-async function ensureDeliveryJob(
-  queue: Pick<Queue<DeliveryJobData>, "getJob" | "add">,
-  delivery: DeliveryJobData,
-): Promise<"added" | "replaced" | "skipped"> {
-  const jobId = buildDeliveryJobId(delivery.deliveryId, delivery.runNumber);
-  const existing = await queue.getJob(jobId);
-
-  if (!existing) {
-    await enqueueDeliveryJob(queue, delivery);
-    return "added";
-  }
-
-  const state = await existing.getState();
-  if (state !== "completed" && state !== "failed") {
-    // waiting, delayed, active or waiting-children: a job already exists.
-    return "skipped";
-  }
-
-  try {
-    await existing.remove();
-  } catch (error) {
-    // Auto-removal may have won the race. If the job is really gone, adding a
-    // fresh one below is correct. If it is still retained or became active,
-    // leave it for the next sweep instead of masking the failure.
-    const current = await queue.getJob(jobId);
-    if (current) {
-      const currentState = await current.getState();
-      if (currentState === "completed" || currentState === "failed") {
-        throw error;
-      }
-      return "skipped";
-    }
-  }
-
-  await enqueueDeliveryJob(queue, delivery);
-  return "replaced";
-}
-
-/**
  * Repairs missing BullMQ jobs for overdue, deliverable deliveries.
  *
  * Scans ONLY overdue rows: PENDING, non-demo, endpoint ACTIVE, and
@@ -92,6 +40,9 @@ async function ensureDeliveryJob(
  *
  * The database row is already committed before any job is enqueued, so this
  * function never creates business state or increments attempt counters.
+ * Before each add/replace, the row is re-checked so a delivery that became
+ * non-pending, non-due, paused, or demo between the page query and the enqueue
+ * is skipped rather than re-added.
  */
 export async function sweepOverdueDeliveries(options: SweepOptions): Promise<SweepResult> {
   const { prisma, queue } = options;
@@ -136,6 +87,24 @@ export async function sweepOverdueDeliveries(options: SweepOptions): Promise<Swe
 
     for (const row of rows) {
       result.scanned += 1;
+
+      // Re-check immediately before touching BullMQ. The page query above can
+      // be stale if a worker finishes or reschedules the row in the meantime.
+      const stillEligible = await prisma.delivery.findFirst({
+        where: {
+          id: row.id,
+          status: DeliveryStatus.PENDING,
+          endpoint: { status: EndpointStatus.ACTIVE },
+          event: { user: { isDemo: false } },
+          nextAttemptAt: { lte: cutoff },
+        },
+        select: { id: true },
+      });
+      if (!stillEligible) {
+        result.skipped += 1;
+        continue;
+      }
+
       const outcome = await ensureDeliveryJob(queue, {
         deliveryId: row.id,
         runNumber: row.runNumber,

@@ -16,3 +16,35 @@ export function createRedisConnection(redisUrl: string): Redis {
     enableReadyCheck: true,
   });
 }
+
+function parseConfigGetPairs(raw: unknown): Record<string, string> {
+  if (!Array.isArray(raw)) return {};
+  const map: Record<string, string> = {};
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    map[String(raw[i])] = String(raw[i + 1]);
+  }
+  return map;
+}
+
+/**
+ * Verifies Redis persistence and eviction settings required for BullMQ
+ * reliability (noeviction + appendonly=yes). Fails fast on mismatch.
+ */
+export async function assertRedisConfig(redis: Pick<Redis, "config">): Promise<void> {
+  const policyRaw = await redis.config("GET", "maxmemory-policy");
+  const aofRaw = await redis.config("GET", "appendonly");
+
+  const policy = parseConfigGetPairs(policyRaw)["maxmemory-policy"];
+  const appendonly = parseConfigGetPairs(aofRaw)["appendonly"];
+
+  if (policy !== "noeviction") {
+    throw new Error(
+      `Unsafe Redis configuration: expected maxmemory-policy=noeviction, got "${policy ?? "unknown"}".`,
+    );
+  }
+  if (appendonly !== "yes") {
+    throw new Error(
+      `Unsafe Redis configuration: expected appendonly=yes, got "${appendonly ?? "unknown"}".`,
+    );
+  }
+}
