@@ -85,7 +85,7 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
         />
       ) : null}
 
-      <section className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-6">
+      <section className="rounded-xl border border-slate-800/90 bg-[#0f1624] p-6">
         <h2 className="text-lg font-semibold text-white">Create an API key</h2>
         <p className="mt-1 text-sm leading-6 text-slate-400">
           API keys authenticate event ingestion in a later phase. Use a separate key per
@@ -103,12 +103,12 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
             required
             maxLength={80}
             placeholder="e.g. Production ingestion"
-            className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+            className="min-w-0 flex-1 rounded-xl border border-slate-800 bg-[#090d16] px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-indigo-500"
           />
           <button
             type="submit"
             disabled={creating}
-            className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {creating ? "Creating…" : "Create API key"}
           </button>
@@ -139,7 +139,7 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
               return (
                 <li
                   key={apiKey.id}
-                  className="flex flex-col gap-4 rounded-2xl border border-slate-700/70 bg-slate-900/50 p-5 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-4 rounded-xl border border-slate-800/90 bg-[#0f1624] p-5 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">

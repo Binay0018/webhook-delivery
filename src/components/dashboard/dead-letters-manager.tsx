@@ -81,7 +81,7 @@ export function DeadLettersManager({
           type="button"
           disabled={readOnly || replayingAll || items.length === 0}
           onClick={() => void handleReplayAll()}
-          className="rounded-lg bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+          className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
         >
           {replayingAll ? "Replaying..." : "Replay all active"}
         </button>
@@ -98,7 +98,7 @@ export function DeadLettersManager({
         </p>
       ) : null}
 
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/50">
+      <div className="overflow-hidden rounded-xl border border-slate-800/90 bg-[#0f1624]">
         {items.length === 0 ? (
           <p className="p-6 text-sm text-slate-400">No open dead letters.</p>
         ) : (

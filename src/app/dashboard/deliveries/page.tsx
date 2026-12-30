@@ -18,7 +18,7 @@ export default async function DeliveriesPage() {
   return (
     <div className="space-y-6">
       <div>
-        <p className="text-xs font-semibold tracking-[0.18em] text-sky-300 uppercase">
+        <p className="text-xs font-semibold tracking-[0.18em] text-indigo-300 uppercase">
           Observability
         </p>
         <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white">

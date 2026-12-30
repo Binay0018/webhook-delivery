@@ -59,7 +59,7 @@ export function SignInButtons({ providers }: SignInButtonsProps) {
           type="button"
           onClick={() => handleSignIn(provider)}
           disabled={pendingProvider !== null}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-400 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-500 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pendingProvider === provider ? "Redirecting…" : providerLabels[provider]}
         </button>

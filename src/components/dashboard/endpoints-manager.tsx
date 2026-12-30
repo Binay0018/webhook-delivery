@@ -212,12 +212,12 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
         />
       ) : null}
 
-      <section className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-6">
+      <section className="rounded-xl border border-slate-800/90 bg-[#0f1624] p-6">
         <h2 className="text-lg font-semibold text-white">Add an endpoint</h2>
         <p className="mt-1 text-sm leading-6 text-slate-400">
           HTTPS URLs only; embedded credentials and private/reserved targets are rejected.
           Loopback targets are allowed only in non-production when{" "}
-          <code className="font-mono text-sky-300">ALLOW_LOCALHOST_WEBHOOKS=true</code>.
+          <code className="font-mono text-indigo-300">ALLOW_LOCALHOST_WEBHOOKS=true</code>.
         </p>
         <form onSubmit={handleCreate} className="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_auto]">
           <div>
@@ -232,7 +232,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               required
               maxLength={80}
               placeholder="Endpoint name"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+              className="w-full rounded-xl border border-slate-800 bg-[#090d16] px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-indigo-500"
             />
           </div>
           <div>

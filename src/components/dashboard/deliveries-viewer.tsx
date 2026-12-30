@@ -226,14 +226,14 @@ export function DeliveriesViewer({
     <div className="space-y-6">
       <form
         onSubmit={applyFilters}
-        className="flex flex-wrap items-end gap-3 rounded-2xl border border-slate-700/70 bg-slate-900/50 p-4"
+        className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-800/90 bg-[#0f1624] p-4"
       >
         <div>
           <label className="block text-xs font-medium text-slate-400">Status</label>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            className="mt-1 rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">All statuses</option>
             <option value="PENDING">PENDING</option>
@@ -247,7 +247,7 @@ export function DeliveriesViewer({
           <select
             value={endpointFilter}
             onChange={(e) => setEndpointFilter(e.target.value)}
-            className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            className="mt-1 rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
             <option value="">All endpoints</option>
             {endpoints.map((ep) => (
@@ -265,7 +265,7 @@ export function DeliveriesViewer({
             value={eventTypeFilter}
             onChange={(e) => setEventTypeFilter(e.target.value)}
             placeholder="e.g. order.created"
-            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600"
+            className="mt-1 w-full rounded-lg border border-slate-800 bg-[#090d16] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-indigo-500 focus:outline-none"
           />
         </div>
 
@@ -273,7 +273,7 @@ export function DeliveriesViewer({
           <button
             type="submit"
             disabled={loadingList}
-            className="rounded-lg bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-50"
+            className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:opacity-50"
           >
             {loadingList ? "Filtering..." : "Filter"}
           </button>
@@ -286,7 +286,7 @@ export function DeliveriesViewer({
         </p>
       ) : null}
 
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/50">
+      <div className="overflow-hidden rounded-xl border border-slate-800/90 bg-[#0f1624]">
         {visibleDeliveries.length === 0 ? (
           <p className="p-6 text-sm text-slate-400">No deliveries match the current filters.</p>
         ) : (

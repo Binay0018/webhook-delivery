@@ -25,13 +25,13 @@ const features = [
 
 export default function HomePage() {
   return (
-    <main className="relative flex min-h-screen items-center justify-center overflow-hidden px-6 py-16">
+    <main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#090d16] px-6 py-16">
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(56,189,248,0.18),transparent_45%)]"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(99,102,241,0.16),transparent_45%)]"
       />
       <section className="relative w-full max-w-5xl">
-        <div className="mb-8 inline-flex items-center gap-2 rounded-full border border-sky-400/30 bg-sky-400/10 px-3 py-1 text-xs font-semibold tracking-[0.18em] text-sky-300 uppercase">
+        <div className="mb-8 inline-flex items-center gap-2 rounded-full border border-indigo-400/30 bg-indigo-400/10 px-3 py-1 text-xs font-semibold tracking-[0.18em] text-indigo-300 uppercase">
           Phase 2 · Accounts &amp; endpoints
         </div>
         <h1 className="max-w-3xl text-4xl font-semibold tracking-tight text-white sm:text-6xl">
@@ -46,7 +46,7 @@ export default function HomePage() {
         <div className="mt-8 flex flex-wrap gap-3">
           <Link
             href="/sign-in"
-            className="rounded-xl bg-sky-400 px-5 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-300"
+            className="rounded-xl bg-indigo-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400"
           >
             Sign in
           </Link>
@@ -68,7 +68,7 @@ export default function HomePage() {
           {features.map((item) => (
             <div
               key={item.label}
-              className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-5 backdrop-blur"
+              className="rounded-xl border border-slate-800 bg-[#0f1624] p-5"
             >
               <dt className="text-xs font-semibold tracking-[0.16em] text-slate-400 uppercase">
                 {item.label}
