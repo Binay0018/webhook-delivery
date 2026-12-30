@@ -23,6 +23,18 @@ import { getIntegrationEnv } from "../helpers/integration";
 
 jest.setTimeout(30_000);
 
+// This suite asserts the no-S3 fallback (all accepted bodies stay inline).
+// Remove storage env loaded from .env so the web singleton resolves to null.
+for (const key of [
+  "S3_BUCKET",
+  "AWS_REGION",
+  "S3_ENDPOINT",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+]) {
+  delete process.env[key];
+}
+
 let prisma: PrismaClient;
 let userA: string;
 let userB: string;

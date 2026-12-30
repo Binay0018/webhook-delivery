@@ -2,9 +2,9 @@
 
 A production-style, multi-tenant webhook delivery service built phase by phase. Customers authenticate with OAuth, manage endpoints and API keys, and ingest events that are fanned out, signed, retried with jitter, dead-lettered, and replayed.
 
-> **Current status (after Phase 6):** Phases 1–6 are implemented and tested. This includes OAuth with verified-email account linking, API keys, endpoints with encrypted signing secrets and rotation overlap, `POST /api/events` ingestion with API-key auth, Zod validation, a 256 KiB raw-body limit and tenant-scoped idempotency, a PostgreSQL-first outbox, a separate BullMQ worker with HMAC-SHA256 signing, send-time SSRF protection, timeouts and no redirects, retries and dead-lettering, observability APIs, dashboard viewers, replay one/all, a Postgres-backed read-only demo receiver, and production Docker/CI/CD hardening. **Vercel is PostgreSQL-only:** the web app has no Redis env setting or Redis client.
+> **Current status (after Phase 7):** Phases 1–7 are implemented and tested. This includes OAuth with verified-email account linking, API keys, endpoints with encrypted signing secrets and rotation overlap, `POST /api/events` ingestion with API-key auth, Zod validation, a 256 KiB raw-body limit and tenant-scoped idempotency, a PostgreSQL-first outbox, a separate BullMQ worker with HMAC-SHA256 signing, send-time SSRF protection, timeouts and no redirects, retries and dead-lettering, observability APIs, dashboard viewers, replay one/all, a Postgres-backed read-only demo receiver, production Docker/CI/CD hardening, and optional S3-compatible storage for large payloads, dead-letter archives, tenant-checked presigned URLs, and orphan cleanup. **Vercel is PostgreSQL-only for queueing:** the web app has no Redis env setting or Redis client.
 >
-> **Still deferred:** payloads are currently stored inline in PostgreSQL (S3 offload above 32 KiB and dead-letter archives are Phase 7), per-customer Redis rate limiting and automatic 5-failure auto-disable transitions are Phase 8, and k6 load tests / OpenAPI docs are Phase 9. Production deployment is documented in [`docs/production-deployment.md`](docs/production-deployment.md).
+> **Still deferred:** per-customer Redis rate limiting and automatic 5-failure auto-disable transitions are Phase 8, and k6 load tests / OpenAPI docs are Phase 9. S3 storage is an optional feature gate; deployments without storage configured keep the inline-only behavior and continue working unchanged. Production deployment is documented in [`docs/production-deployment.md`](docs/production-deployment.md).
 
 ## Repository layout
 
@@ -12,12 +12,12 @@ A production-style, multi-tenant webhook delivery service built phase by phase. 
 webhook-delivery/
 ├── .github/workflows/
 │   ├── ci.yml                        # CI: migrate, seed, lint, typecheck, tests, build, Docker checks
-│   └── deploy.yml                    # main-only CD: migrate, deploy Vercel web, deploy Railway worker
+│   └── deploy.yml                    # main-only CD: migrate, deploy Railway worker, deploy Vercel web
 ├── docs/
 │   ├── deployment-connectivity.md    # Secure Vercel + Railway connectivity and outbox design
 │   └── production-deployment.md      # Pricing, env vars, OAuth callbacks, dashboard setup, rollback
 ├── prisma/
-│   ├── migrations/                   # 4 committed migrations (init through event subscriptions)
+│   ├── migrations/                   # 5 committed migrations (init through Phase 7 storage-key indexes)
 │   ├── schema.prisma
 │   └── seed.ts
 ├── src/
@@ -26,10 +26,11 @@ webhook-delivery/
 │   │   ├── api/api-keys/…                    # list/create, revoke
 │   │   ├── api/endpoints/…                   # CRUD, disable, enable, rotate secret
 │   │   ├── api/events/route.ts               # API-key event ingestion
+│   │   ├── api/events/[id]/payload/route.ts  # ownership-checked presigned payload URL
 │   │   ├── api/health/route.ts               # PostgreSQL-only web health check
 │   │   ├── api/metrics/route.ts              # tenant metrics
 │   │   ├── api/deliveries/…                  # list/detail/attempts
-│   │   ├── api/dead-letters/…                # list/replay one/replay all
+│   │   ├── api/dead-letters/…                # list/replay one/replay all/archive presign
 │   │   ├── api/demo/receiver/[endpointId]/…  # public demo receiver + mode toggle
 │   │   ├── dashboard/…                       # overview, endpoints, API keys, deliveries, dead letters
 │   │   ├── demo/page.tsx                     # public read-only demo view
@@ -45,6 +46,10 @@ webhook-delivery/
 │   │   ├── endpoints/                        # Zod schemas + endpoint service
 │   │   ├── events/                           # ingestion Zod schemas + transactional service
 │   │   ├── dead-letters/service.ts           # transactional single/batched replay
+│   │   ├── dead-letters/archive.ts           # DLQ JSON archive, retry + pending sweep
+│   │   ├── storage/s3.ts                     # S3 SDK v3 adapter, config, key builders
+│   │   ├── storage/downloads.ts              # ownership-checked presigned URL services
+│   │   ├── storage/orphan-cleanup.ts         # reference-checked orphan object cleanup
 │   │   ├── observability/service.ts          # metrics, filters, pagination, attempts
 │   │   ├── demo/                             # Postgres-backed demo receiver core
 │   │   ├── security/webhook-url.ts           # creation-time URL/SSRF validation
@@ -67,7 +72,8 @@ webhook-delivery/
 │   ├── integration/                          # real PostgreSQL + Redis tests (incl. E2E lifecycle)
 │   └── unit/                                 # pure helpers, worker health/shutdown, RTL homepage
 ├── Dockerfile / Dockerfile.worker            # non-root production images with HEALTHCHECK
-├── docker-compose.yml                        # local PostgreSQL 18 + Redis 8.10.5
+├── docker/garage.toml                        # local single-node Garage v2.6.0 configuration
+├── docker-compose.yml                        # local PostgreSQL 18 + Redis 8.10.5 + Garage S3
 ├── docker-compose.prod.yml                   # self-hosted production-like stack
 ├── .env.production.example                   # placeholder-only production template
 ├── jest.config.js
@@ -94,13 +100,13 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
                          ▼
                   Redis 8.10 (Railway, private)
                          │
-                  Large payloads / DLQ archives ──▶ Private S3 bucket (Phase 7)
+                  Large payloads / DLQ archives ──▶ Private S3-compatible bucket (optional, Phase 7)
 ```
 
-- **PostgreSQL is the source of truth.** Events and deliveries are durable before Redis sees anything.
-- **Vercel never touches Redis.** It writes PostgreSQL only. `REDIS_URL` is not part of the web environment schema, and `src/worker/` is not imported by any web route.
-- **The worker owns Redis.** The outbox dispatcher polls due `PENDING` deliveries with `enqueuedAt IS NULL` about every second and enqueues them using deterministic job IDs. The sweeper repairs lost jobs. The worker also performs HTTP deliveries, retries, and dead-lettering; per-customer rate limiting and automatic auto-disable transitions are scheduled for Phase 8.
-- **S3** will store large payloads and dead-letter archives in Phase 7; until then all ingestion payloads are stored inline in `Event.payload` (up to the 256 KiB request limit) and `payloadS3Key` stays `NULL`.
+- **PostgreSQL is the source of truth.** Events, ownership, delivery state, and storage keys are durable before Redis sees anything.
+- **Vercel never touches Redis.** It writes PostgreSQL only. `REDIS_URL` is not part of the web environment schema, and `src/worker/` is not imported by any web route. Vercel may access private S3 for offload uploads and presigned download URL generation when Phase 7 storage is enabled.
+- **The worker owns Redis.** The outbox dispatcher polls due `PENDING` deliveries with `enqueuedAt IS NULL` about every second and enqueues them using deterministic job IDs. The sweeper repairs lost jobs. The worker also performs HTTP deliveries, retries, dead-lettering, S3 payload reads/DLQ archive writes, pending-archive retries, and orphan cleanup; per-customer rate limiting and automatic auto-disable transitions are scheduled for Phase 8.
+- **S3 is an optional feature gate.** When `AWS_REGION` and `S3_BUCKET` are unset, every accepted payload stays inline in `Event.payload` (up to the 256 KiB request limit), `payloadS3Key` stays `NULL`, DLQ archiving/presigned storage URLs report storage unavailable, and the app/worker boot and deliver normally. When enabled, raw bodies **strictly larger than 32 KiB** and DLQ archives go to the private bucket; bodies at or below 32 KiB remain inline. PostgreSQL remains the source of truth for metadata, ownership, and keys.
 
 ## Approved decisions
 
@@ -118,8 +124,9 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
 | Delivery contract | `X-Webhook-Id = Event.id`; fresh `X-Webhook-Timestamp` Unix seconds and `X-Webhook-Signature = v1=hex(HMAC-SHA256(secret, messageId + "." + timestamp + "." + rawBodyBytes))` per attempt; multiple `v1=` signatures during overlap; timestamp ±300s checked before HMAC. |
 | API keys | `whk_` + 32 random bytes (base64url). Shown once; stored as SHA-256 hex (`keyHash`, unique) + 12-char display prefix. Revocation is immediate. |
 | Signing secrets | `whsec_` + 32 random bytes (base64url). Stored AES-256-GCM with random 96-bit IV and 128-bit tag in a versioned envelope. Rotation overlap defaults to 24h (`SIGNING_SECRET_OVERLAP_HOURS`), configurable including `0`. |
-| Idempotency | `POST /api/events` returns `202`; duplicate matching `(userId, Idempotency-Key)` and raw-body SHA-256 returns `202` + `Idempotent-Replayed: true`; differing hash returns `409`; keys are tenant-scoped, so another tenant's key/event is never visible (cross-tenant ID lookups return `404`); max raw body 256 KiB; payloads are stored inline today; S3 offload above 32 KiB is Phase 7. |
-| Event ingestion | `POST /api/events` uses `Authorization: Bearer whk_...` and `Idempotency-Key`; JSON body `{ "type": "...", "payload": { ... } }`; raw body is stored byte-for-byte in `Event.payload`; one transaction inserts the Event and fans out `PENDING` Deliveries (`enqueuedAt = null`) to every endpoint for the tenant, including disabled/auto-disabled endpoints (their rows stay paused). No Redis/worker call. |
+| Idempotency | `POST /api/events` returns `202`; duplicate matching `(userId, Idempotency-Key)` and raw-body SHA-256 returns `202` + `Idempotent-Replayed: true`; differing hash returns `409`; keys are tenant-scoped, so another tenant's key/event is never visible (cross-tenant ID lookups return `404`); max raw body 256 KiB; bodies >32 KiB offload to S3 when storage is configured, otherwise all payloads stay inline; a losing idempotent upload is deleted best-effort. |
+| Event ingestion | `POST /api/events` uses `Authorization: Bearer whk_...` and `Idempotency-Key`; JSON body `{ "type": "...", "payload": { ... } }`; raw body is stored byte-for-byte (inline in `Event.payload` or in S3 at `events/<eventId>` when >32 KiB and configured); one transaction inserts the Event and fans out `PENDING` Deliveries (`enqueuedAt = null`) to every endpoint for the tenant, including disabled/auto-disabled endpoints (their rows stay paused). No Redis/worker call. |
+| S3 storage / DLQ archive | Optional feature gate on `AWS_REGION` + `S3_BUCKET`. Raw bodies strictly >32 KiB go to private `events/<eventId>` byte-for-byte; <=32 KiB stay inline. Worker verifies size, reconstructs exact bytes for HMAC, and archives dead letters as JSON at `dead-letters/<deliveryId>/run-<runNumber>.json` with retry + pending sweep. Storage read/config failures delay/retry deliveries as our infrastructure fault without an attempt row, attempt-count increment, DLQ, or auto-disable count. Presigned GET URLs require tenant ownership and short TTL; hourly leader-locked orphan cleanup deletes unreferenced objects older than 24h. Local/CI uses Garage v2.6.0; production uses a private managed bucket. Roll out worker storage first (`s3Configured=true`), then web. |
 | SSRF / delivery safety | Creation-time rejects non-HTTPS, credentials, fragments, private/loopback/link-local/CGNAT/metadata/multicast/reserved/IPv4-mapped IPv6, and private hostnames. Send-time DNS resolution and pinned lookup happen in the worker. Loopback allowed only when `NODE_ENV !== "production"` and `ALLOW_LOCALHOST_WEBHOOKS=true`. No proxies or redirects; default 5s timeout implemented. |
 | Rate limits | **Planned for Phase 8, not implemented yet:** per-customer Redis token bucket (burst 10, refill 5 tokens/s) should delay scheduling but never drop events; it belongs worker-side because Vercel has no Redis access. |
 | Metrics | Queue depth = `PENDING` for `ACTIVE`; paused count = `PENDING` for disabled endpoints; success rate = `SUCCEEDED / (SUCCEEDED + DEAD_LETTER)`; p95 over attempt `latencyMs`. |
@@ -204,7 +211,7 @@ Client ──HTTPS──▶ Next.js on Vercel (OAuth, dashboard, API keys, endpo
   - same key + different hash → `409 conflict` (`Idempotency-Key was already used with a different request body.`).
   - Keys are tenant-scoped: another tenant can reuse the same key/body independently and never sees this tenant's event. Future cross-tenant resource-ID lookups return `404`.
 - **Transactional fan-out:** one transaction inserts `Event` and `Delivery` rows for **all** endpoints belonging to that tenant, including `DISABLED` and `AUTO_DISABLED` endpoints. Every delivery is `PENDING`, `runNumber = 1`, `attemptCount = 0`, `replayCount = 0`, `nextAttemptAt = now`, and `enqueuedAt = null`. Disabled endpoints' rows remain paused; the worker dispatcher only picks `ACTIVE` endpoints. There is no Redis, BullMQ, or worker call on the web side.
-- **Inline payloads (Phase 3):** `Event.payload` holds the raw bytes, `payloadS3Key = null`, and `payloadSize = raw byte length`. S3 offload above 32 KiB is intentionally deferred to Phase 7.
+- **Inline payloads (Phase 3 baseline):** `Event.payload` holds the raw bytes, `payloadS3Key = null`, and `payloadSize = raw byte length`. Phase 7 adds the optional >32 KiB S3 offload path without changing this behavior when storage is not configured.
 - **No schema migration needed:** Phase 3 uses the existing `Event_payload_source_check`, `Event_payload_size_check`, and unique index `(userId, idempotencyKey)`.
 
 ### Try ingestion with PowerShell
@@ -302,11 +309,55 @@ npm test
 npm run build
 ```
 
+## Phase 7 features: S3 offload, archives, presigned URLs, orphan cleanup
+
+### Optional storage and no-S3 compatibility
+
+S3-compatible storage is enabled only when **both** `AWS_REGION` and `S3_BUCKET` are set. With neither set, the web app and worker start and behave exactly as before: every accepted body up to 256 KiB stays inline in PostgreSQL, existing inline events deliver normally, and no S3 network call is made. This means merging Phase 7 to `main` does not break a live deployment that has no bucket configured. Partial configuration is rejected at startup: `AWS_REGION`/`S3_BUCKET` must be paired, static `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` must be paired (or both omitted for an IAM role), and `S3_ENDPOINT` must be an absolute `http(s)` URL and requires bucket/region. `S3_FORCE_PATH_STYLE` defaults to `false`, `S3_PRESIGN_EXPIRES_SECONDS` defaults to `300` (60–3600), and `STORAGE_RETRY_DELAY_MS` defaults to `30000` (100–3,600,000).
+
+**Production storage model:** PostgreSQL remains the source of truth for users, events, endpoint subscriptions, deliveries, attempts, dead letters, ownership, and storage keys. Object storage holds only two kinds of private bytes: raw event bodies strictly larger than **32 KiB** (`events/<eventId>`) and JSON dead-letter archives (`dead-letters/<deliveryId>/run-<runNumber>.json`). Small bodies (`<= 32 KiB`) remain inline. The bucket must be private (Block Public Access on, default SSE), with an IAM identity scoped to `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on objects and `s3:ListBucket` on the bucket/prefixes. AWS S3 (`us-east-1` reference) needs no endpoint; R2/B2/other S3-compatible providers use `S3_ENDPOINT` and usually `S3_FORCE_PATH_STYLE=true`. Local development and CI use maintained **Garage v2.6.0** (`dxflrs/garage:v2.6.0`) via Docker Compose on `http://localhost:3900` with a dev-only `webhook-delivery-local` bucket; production never uses the Garage container.
+
+### Ingestion offload
+
+- `POST /api/events` still authenticates the API key, validates `Idempotency-Key` and JSON, and enforces the 256 KiB raw-body limit. Byte length is the exact raw UTF-8 body length.
+- Bodies **strictly greater than 32,768 bytes** are uploaded first to a request-owned UUID key `events/<eventId>`; the DB transaction then inserts `Event.payload = NULL`, `payloadS3Key = key`, and `payloadSize = raw byte length`. Exactly 32,768 bytes stays inline (`payloadS3Key = NULL`).
+- An S3 upload failure returns `503 { "error": { "code": "storage_unavailable", ... } }` and writes no event/deliveries (our infrastructure fault, not a validation failure).
+- On DB rollback, upload failure cleanup, or losing an idempotency race, the request deletes its own uploaded object best-effort; if that deletion fails, the orphan sweep later removes it after the grace period.
+- Without S3 configured, >32 KiB bodies are stored inline unchanged.
+
+### Worker delivery and storage-failure ownership
+
+- Before creating a `DeliveryAttempt`, the worker loads the raw bytes: inline `Event.payload` or `payloadS3Key` from S3, verifying byte length equals `Event.payloadSize`. Signing and delivery use those exact bytes, so HMAC signatures are identical for inline and offloaded events.
+- If S3 is not configured on the worker, the object read fails, or the size mismatches, the worker treats this as **our storage failure**: it updates `Delivery.nextAttemptAt` and `lastError`, schedules the BullMQ job with `moveToDelayed` + `DelayedError`, and returns `storage_retry_scheduled`. It creates **no `DeliveryAttempt` row**, does **not** increment `attemptCount`, does **not** dead-letter, and does **not** increment endpoint auto-disable failures. The same delivery succeeds when storage becomes available/configured.
+- Existing inline rows continue to deliver when S3 is configured on the worker.
+
+### Dead-letter archive
+
+- On dead-lettering (max attempts exhausted or SSRF-blocked), the worker writes a JSON archive containing event/delivery metadata, dead-letter reason, all attempts for the run, and the raw payload as UTF-8 text (plus byte size). Upload failures are retried inline (default 3 attempts with 500 ms delay) and never change delivery/attempt state.
+- If archiving still fails, `DeadLetter.archiveS3Key` stays `NULL`. The worker's leader-locked sweeper periodically calls `archivePendingDeadLetters` to retry open dead letters whose archive is missing, reloading offloaded payload bytes from S3 when needed.
+- Archive keys and payload keys are unique nullable indexes (`Event_payloadS3Key_key`, `DeadLetter_archiveS3Key_key`, additive migration `20261230120000_phase7_storage_key_indexes`).
+
+### Presigned downloads (ownership first)
+
+- `GET /api/events/[id]/payload` and `GET /api/dead-letters/[id]/archive` require a signed-in session and `withApiAuth`. The service first queries by `(id, userId)`: missing or cross-tenant IDs return `404`, never a URL. Only after ownership does it check storage: no S3 config → `503 storage_unavailable`; inline event → `409 payload_not_offloaded`; unarchived dead letter → `409 archive_not_available`.
+- Success returns `{ url, expiresAt }` with `Cache-Control: no-store`; the presigned GET URL expires after `S3_PRESIGN_EXPIRES_SECONDS` (default 300s).
+
+### Orphan cleanup
+
+- Ingestion best-effort deletes its own object on rollback/duplicate. The worker additionally runs an hourly leader-locked cleanup under `webhook-delivery:orphans:leader`.
+- Cleanup lists objects under `events/` and `dead-letters/`, skips objects newer than the 24-hour grace period, queries PostgreSQL in batches for `Event.payloadS3Key` and `DeadLetter.archiveS3Key`, and deletes only unreferenced objects. DB-referenced objects and recent uploads are always preserved.
+
+### Rollout order and CI/CD
+
+Worker storage access must be configured and verified **before** the web app starts offloading. GitHub Actions `deploy.yml` therefore runs migrations, deploys the Railway worker, then deploys Vercel web. For a manual toggle: (1) create the private bucket/IAM identity, (2) set storage env on the Railway worker and deploy; confirm `worker_started` log has `"s3Configured":true`, (3) only then set the same values on Vercel web and deploy. Enabling web early cannot lose events—deliveries wait as storage retries—but they will not make progress until the worker is configured. When rolling back, disable storage on web first; keep worker storage access until all existing `payloadS3Key`/`archiveS3Key` rows are drained or migrated.
+
+Local/CI Compose includes `garage`; `.env.example` contains matching dev-only endpoint/region/bucket/credentials. Run `npm run infra:up` before integration tests. Tests target only `http://localhost:3900` with fixed local credentials and clean up their objects; `tests/integration/events.test.ts` explicitly unsets S3 env to prove the no-S3 inline path.
+
 ## Prerequisites
 
 - **Node.js 24 LTS** (CI pins `24.24.0`; `engines` accepts `>=24 <25`)
 - **npm 11**
-- **Docker Desktop** with Docker Compose v2 (local PostgreSQL/Redis; not needed for web-only production)
+- **Docker Desktop** with Docker Compose v2 (local PostgreSQL 18, Redis 8.10.5 and Garage S3 for development/tests; not needed for web-only production)
 
 Pinned stack: Next.js `16.5.3`, React `19.3.1`, Tailwind CSS `4.3.5`, TypeScript `6.0.3`, ESLint `9.39.5` (pinned for `eslint-config-next` peer compatibility), Prisma / `@prisma/client` / `@prisma/adapter-pg` `7.10.1`, `pg` `8.23.1`, PostgreSQL `18`, Redis `8.10.5`, BullMQ `6.9.3`, ioredis `6.2.0`, Better Auth `1.7.32`, AWS SDK v3 `3.1197.0`, Zod `4.6.7`, Jest `30.5.2`, React Testing Library `16.3.3`.
 
@@ -340,23 +391,24 @@ cp .env.example .env
 
 Add GitHub and/or Google OAuth credentials to `.env` to test real sign-in locally (see [OAuth manual verification](#oauth-manual-verification)). Without them, `/sign-in` explains that no provider is configured; the automated tests inject fake provider credentials to verify OAuth redirect construction.
 
-### 3. Start PostgreSQL 18 and Redis 8.10.5
+### 3. Start PostgreSQL 18, Redis 8.10.5 and Garage S3
 
 ```bash
 npm run infra:up
 docker compose ps
 ```
 
-Both services should show `healthy`. Redis starts with a password, AOF persistence (`appendfsync everysec`), and `maxmemory-policy noeviction`. Redis is used only by integration tests and the separate worker; the web app never connects to it.
+PostgreSQL, Redis, and Garage should all show `healthy`. Redis starts with a password, AOF persistence (`appendfsync everysec`), and `maxmemory-policy noeviction`. Garage provides the private local S3-compatible bucket `webhook-delivery-local` on `http://localhost:3900` for Phase 7 offload/archive/presign tests and local development. Redis is used only by integration tests and the separate worker; the web app never connects to it.
 
-Verify Redis settings:
+Verify Redis and Garage:
 
 ```bash
 docker compose exec -T redis redis-cli -a webhook-redis-dev CONFIG GET maxmemory-policy
 docker compose exec -T redis redis-cli -a webhook-redis-dev CONFIG GET appendonly
+docker compose exec -T garage /garage health
 ```
 
-Expected values: `noeviction` and `yes`.
+Expected Redis values: `noeviction` and `yes`; Garage reports `Cluster health: HEALTHY`.
 
 ### 4. Apply migrations and seed the demo tenant
 
@@ -365,7 +417,7 @@ npm run db:deploy
 npm run db:seed
 ```
 
-Four migrations are applied: the initial schema, the Phase 2 outbox/auth/endpoints migration, the Phase 4 demo-receiver receipts migration, and the Phase 3 endpoint event-type subscriptions migration. Seed summary:
+Five migrations are applied: the initial schema, the Phase 2 outbox/auth/endpoints migration, the Phase 4 demo-receiver receipts migration, the Phase 3 endpoint event-type subscriptions migration, and the Phase 7 storage-key unique-index migration. Seed summary:
 
 ```json
 {
@@ -449,13 +501,18 @@ The worker runs the outbox dispatcher, BullMQ delivery worker, sweeper, and heal
 | `WORKER_CONCURRENCY` | `10` | ignored | yes | Delivery concurrency. |
 | `WORKER_HEALTH_PORT` | `3001` | ignored | yes | Worker health port when `PORT` is not set. |
 | `PORT` | unset | ignored | optional | Railway injects `PORT`; worker health probe binds to it when present. |
-| `AWS_REGION`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | unset | accepted, unused | accepted, unused | Reserved for Phase 7 S3 payload/archive storage; not used yet, so payloads stay inline in PostgreSQL. |
+| `AWS_REGION`, `S3_BUCKET` | unset | optional | optional | Phase 7 feature gate: both must be set to enable S3 offload/archives, or both omitted for inline-only mode. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | unset | optional | optional | Static credentials; optional when an IAM runtime role is available, but must be paired (both or neither). |
+| `S3_ENDPOINT` | unset | optional | optional | Absolute `http(s)` URL for S3-compatible services (e.g. `http://localhost:3900` for Garage); requires bucket + region. Leave unset for AWS S3. |
+| `S3_FORCE_PATH_STYLE` | `false` | optional | optional | `true` for local Garage/custom S3-compatible endpoints; `false` for AWS S3. |
+| `S3_PRESIGN_EXPIRES_SECONDS` | `300` | optional | optional | Presigned GET URL TTL, `60`–`3600`. |
+| `STORAGE_RETRY_DELAY_MS` | `30000` | ignored | optional | Delay before retrying our own S3 read/config failure without consuming an attempt, `100`–`3600000`. |
 
 ## API response conventions
 
 - Success responses return JSON objects such as `{ apiKeys }`, `{ apiKey, secret }`, `{ endpoints }`, `{ endpoint }`, `{ endpoint, signingSecret, secretId, overlapUntil }`, or `{ event }` (ingestion, `202`; replay adds `Idempotent-Replayed: true`).
 - Errors always use `{ "error": { "code": "...", "message": "..." } }`.
-- `400` invalid JSON, `401` unauthenticated/invalid API key, `403` demo read-only or invalid Origin, `404` missing or cross-tenant resource, `409` conflict (revoked API key or idempotency body mismatch), `413` oversized body (management 16 KiB, event ingestion 256 KiB), `422` validation error, `500` unexpected error with no internals leaked.
+- `400` invalid JSON, `401` unauthenticated/invalid API key, `403` demo read-only or invalid Origin, `404` missing or cross-tenant resource, `409` conflict (revoked API key, idempotency body mismatch, `payload_not_offloaded`, `archive_not_available`), `413` oversized body (management 16 KiB, event ingestion 256 KiB), `422` validation error, `500` unexpected error with no internals leaked, `503 storage_unavailable` when S3 is required but not configured/unavailable.
 - Management JSON bodies are limited to 16 KiB; event ingestion bodies are limited to 256 KiB raw bytes.
 
 ## Scripts
@@ -473,7 +530,7 @@ The worker runs the outbox dispatcher, BullMQ delivery worker, sweeper, and heal
 | `npm run db:deploy` | Apply committed migrations. |
 | `npm run db:seed` | Run the idempotent demo seed. |
 | `npm run db:migrate` / `db:reset` / `db:studio` | Prisma development helpers. |
-| `npm run infra:up` / `down` / `logs` | Local PostgreSQL + Redis Compose helpers. |
+| `npm run infra:up` / `down` / `logs` | Local PostgreSQL 18 + Redis 8.10.5 + Garage S3 Compose helpers. |
 
 Jest runs through `node --experimental-vm-modules node_modules/jest/bin/jest.js`. Better Auth ships ESM; on Node 24 this flag exposes the VM module APIs Jest uses to load ESM through native `require(esm)`. Prisma's generated client remains CJS (`moduleFormat = "cjs"`).
 
@@ -484,7 +541,9 @@ Jest runs through `node --experimental-vm-modules node_modules/jest/bin/jest.js`
 
 The initial migration also enforces: one current secret per endpoint, one `OPEN` dead letter per delivery, payload source/size checks (1 byte–256 KiB), non-negative failures/latency, positive run/attempt numbers, and valid HTTP status ranges.
 
-Phase 3 adds **no new migration**. `POST /api/events` uses the existing `Event` columns (`type`, `idempotencyKey`, `requestHash`, `payload`, `payloadS3Key`, `payloadSize`), the unique `(userId, idempotencyKey)` index, and the payload check constraints. `payload` is the raw request body; `payloadS3Key` stays `NULL` until Phase 7.
+Phase 3 adds **no new migration**. `POST /api/events` uses the existing `Event` columns (`type`, `idempotencyKey`, `requestHash`, `payload`, `payloadS3Key`, `payloadSize`), the unique `(userId, idempotencyKey)` index, and the payload check constraints.
+
+Phase 7 adds migration `20261230120000_phase7_storage_key_indexes` with unique nullable indexes `Event_payloadS3Key_key` and `DeadLetter_archiveS3Key_key` (multiple `NULL`s remain allowed). With storage configured, large raw bodies store `payload = NULL`, `payloadS3Key = events/<eventId>`, and `payloadSize = raw byte length`; dead-letter archives set `DeadLetter.archiveS3Key = dead-letters/<deliveryId>/run-<runNumber>.json`.
 
 ## Outbox, retry, and sweeper behavior
 
@@ -528,19 +587,21 @@ It rejects empty IDs, IDs containing `:`, and non-positive/non-integer run numbe
 ## Testing
 
 ```bash
-npm run test:unit        # 105 tests across 13 suites: job ID, backoff, env, crypto, signatures, SSRF fetch/URL, security headers, worker health/shutdown, Redis config, RTL homepage
-npm run test:integration # 54 tests across 13 suites: sweeper, seed, API keys, endpoints, auth linking/Origin, event ingestion, origin guard, worker delivery, demo receiver, observability/replay, Phase 5 HTTP API, health, E2E lifecycle
-npm test                 # 159 tests across 26 suites
+npm run test:unit        # 112 tests across 14 suites: job ID, backoff, env, crypto, signatures, SSRF fetch/URL, security headers, worker health/shutdown, Redis config, S3 config/keys, RTL homepage
+npm run test:integration # 69 tests across 15 suites: sweeper, seed, API keys, endpoints, auth linking/Origin, event ingestion, origin guard, Phase 7 S3 ingestion/presign/cleanup, Phase 7 S3 worker/archives, worker delivery, demo receiver, observability/replay, Phase 5 HTTP API, health, E2E lifecycle
+npm test                 # 181 tests across 29 suites
 ```
 
-Integration tests require PostgreSQL and Redis from Docker Compose and a valid `.env` (including the Phase 2 secrets). They use real Prisma/PostgreSQL, real Redis/BullMQ in the sweeper tests, and unique test users that are cleaned up after each test:
+Integration tests require PostgreSQL, Redis, and Garage from Docker Compose and a valid `.env` (including the Phase 2 secrets and local S3 values). They use real Prisma/PostgreSQL, real Redis/BullMQ in the sweeper tests, and real local Garage S3 in the Phase 7 suites; S3 tests only target `http://localhost:3900` with fixed dev credentials and clean up objects/users they create. `tests/integration/sweeper.test.ts` now cleans only rows created by its own `sweeper-test-` user prefix instead of global `deleteMany({})`.
 
 - `tests/integration/sweeper.test.ts` — enqueue-failure recovery, retained terminal job replacement, skip states, keyset pagination (real BullMQ worker).
 - `tests/integration/seed.test.ts` — demo seed idempotency and counts.
 - `tests/integration/api-keys.test.ts` — show-once secret, hash/prefix storage, authentication/`lastUsedAt`, revocation, validation, cross-tenant 404, demo read-only.
 - `tests/integration/endpoints.test.ts` — encrypted current secret, tenant isolation, URL validation and loopback rules, update/disable/enable with outbox reset, rotation overlap 24h and 0h, demo read-only.
 - `tests/integration/auth.test.ts` — Better Auth Prisma adapter init, anonymous session null, GitHub/Google OAuth redirect construction, Next route handler, API 401 guard; verified-email implicit account linking, provider-unverified and local-unverified rejection; foreign-Origin `403` on `/api/auth/sign-out` and management `POST` with allowed `APP_URL` origin succeeding.
-- `tests/integration/events.test.ts` — `POST /api/events` API-key auth (missing/revoked/demo), Zod validation, 256 KiB boundary (`413` over limit, exact limit stored inline), `202` + replay/idempotency conflict, concurrent-request race (real PostgreSQL unique index), transactional fan-out to active/disabled/auto-disabled endpoints with `enqueuedAt = null`, tenant isolation, and zero-endpoint acceptance.
+- `tests/integration/events.test.ts` — `POST /api/events` API-key auth (missing/revoked/demo), Zod validation, 256 KiB boundary (`413` over limit, exact limit stored inline with S3 env explicitly unset to prove the no-S3 fallback), `202` + replay/idempotency conflict, concurrent-request race (real PostgreSQL unique index), transactional fan-out to active/disabled/auto-disabled endpoints with `enqueuedAt = null`, tenant isolation, and zero-endpoint acceptance.
+- `tests/integration/s3-ingestion.test.ts` — exact 32 KiB inline threshold and 32 KiB + 1 byte S3 offload byte-for-byte, idempotent replay cleanup of losing upload, transaction-rollback cleanup of the uploaded object, `503 storage_unavailable` on upload failure with no DB row, explicit no-S3 fallback, tenant-checked short-lived presigned payload/archive URLs (`404` cross-tenant even without storage, `409` not offloaded/not archived, `503` no storage, `Cache-Control: no-store`), and orphan cleanup preserving referenced/recent objects while deleting old unreferenced ones.
+- `tests/integration/s3-worker.test.ts` — inline delivery with S3 configured, offloaded delivery byte-for-byte + valid HMAC, S3 read outage delays via `DelayedError` across repeated failures with zero attempts/dead-letters and endpoint still `ACTIVE`, payload size mismatch delayed without consuming an attempt, missing worker S3 config never dead-letters and recovers once configured, DLQ archive transient-upload retry, and pending-archive sweep recovery.
 - `tests/integration/observability-replay.test.ts` — tenant metrics, filtered/paginated deliveries and attempts, single and batched replay, paused-endpoint skipping, tenant isolation, and demo read-only enforcement.
 - `tests/integration/phase5-api.test.ts` — Phase 5 HTTP routes: tenant isolation, pagination/filtering, exact metrics, and `403 demo_read_only` on mutations.
 - `tests/integration/demo-receiver.test.ts` — signature verification, stale timestamp rejection, SUCCESS deduplication, FAIL/TIMEOUT behavior without receipts, and tenant-scoped mode updates.
@@ -566,9 +627,9 @@ npm audit --omit=dev
 Expected results:
 
 - `npm ci` completes without peer dependency warnings.
-- All four migrations are applied or up to date; both seed runs print identical summaries.
-- ESLint, TypeScript, and production build exit 0. Build route table includes `/`, `/sign-in`, `/dashboard` (overview, endpoints, API keys, deliveries, dead letters), `/demo`, `/api/auth/[...all]`, `/api/health`, `/api/api-keys` (+ revoke), `/api/endpoints` (+ id, disable, enable, secrets/rotate), `/api/events`, `/api/metrics`, `/api/deliveries` (+ id/attempts), `/api/dead-letters` (+ replay/replay-all), and `/api/demo/receiver/[endpointId]`.
-- All 159 tests across 26 suites pass.
+- All five migrations are applied or up to date; both seed runs print identical summaries.
+- ESLint, TypeScript, and production build exit 0. Build route table includes `/`, `/sign-in`, `/dashboard` (overview, endpoints, API keys, deliveries, dead letters), `/demo`, `/api/auth/[...all]`, `/api/health`, `/api/api-keys` (+ revoke), `/api/endpoints` (+ id, disable, enable, secrets/rotate), `/api/events`, `/api/events/[id]/payload`, `/api/metrics`, `/api/deliveries` (+ id/attempts), `/api/dead-letters` (+ replay/replay-all, `[id]/archive`), and `/api/demo/receiver/[endpointId]`.
+- All 181 tests across 29 suites pass (112 unit across 14 suites; 69 integration across 15 suites).
 - `npm audit --omit=dev` reports `found 0 vulnerabilities`.
 - Next.js web output does not import `ioredis`/`bullmq` or read `REDIS_URL`.
 - Production images build, both health probes return 200, and the worker exits 0 after SIGTERM with `worker_shutting_down` then `worker_stopped` logs.
@@ -579,14 +640,15 @@ Production plan:
 
 - **Vercel** — Next.js web app pinned to `iad1` (Washington, D.C.); PostgreSQL-only.
 - **Railway Hobby** — PostgreSQL 18, Redis 8, and the separate worker in Railway US East, ideally one project/environment so private `.railway.internal` DNS works.
-- **AWS S3** — private `us-east-1` bucket for large payloads and DLQ archives (Phase 7, not configured yet; payloads are currently inline in PostgreSQL).
+- **S3-compatible private bucket** — optional Phase 7 feature: `us-east-1` AWS S3 (or a custom S3-compatible provider) for raw bodies >32 KiB and DLQ archives. Without `AWS_REGION` + `S3_BUCKET`, payloads stay inline in PostgreSQL and all existing behavior works unchanged.
 
 Critical rules:
 
 1. Vercel connects to Railway PostgreSQL over the **public TLS URL** (`sslmode=require`) with `DATABASE_POOL_MAX=3`.
-2. Vercel has **no `REDIS_URL`, no Redis client, no worker bridge, no Redis health check, and no Redis demo dedupe**. Demo receiver dedupe uses PostgreSQL uniqueness/state.
+2. Vercel has **no `REDIS_URL`, no Redis client, no worker bridge, no Redis health check, and no Redis demo dedupe**. Demo receiver dedupe uses PostgreSQL uniqueness/state. Vercel does use S3 only when Phase 7 storage is enabled (upload >32 KiB + presign after ownership check).
 3. Railway worker connects to PostgreSQL and Redis over private networking; `parseWorkerEnv()` requires `REDIS_URL`.
-4. Vercel only writes Event/Delivery rows. The worker's about-1s outbox dispatcher enqueues due `enqueuedAt IS NULL` `PENDING` rows for `ACTIVE`, non-demo endpoints; the sweeper repairs lost jobs.
+4. Vercel only writes Event/Delivery rows (plus optional large-payload S3 objects). The worker's about-1s outbox dispatcher enqueues due `enqueuedAt IS NULL` `PENDING` rows for `ACTIVE`, non-demo endpoints; the sweeper repairs lost jobs, retries pending DLQ archives, and cleans orphaned S3 objects.
+5. When enabling storage, configure/deploy the worker first and verify `worker_started` logs `s3Configured=true`, then enable the same values on Vercel web. CD deploys worker before web.
 
 Full topology, TLS, credentials, connection budgets, Redis configuration, outbox design, and deployment checklist: [`docs/deployment-connectivity.md`](docs/deployment-connectivity.md). Managed production pricing, environment variables, OAuth callbacks, dashboard setup, health checks, and rollback: [`docs/production-deployment.md`](docs/production-deployment.md).
 
@@ -597,19 +659,19 @@ Full topology, TLS, credentials, connection budgets, Redis configuration, outbox
 1. Checkout and Node `24.24.0` with npm cache
 2. `npm ci`
 3. Copy `.env.example` to `.env`
-4. Start PostgreSQL 18 and Redis 8.10.5 via Docker Compose and wait for health
-5. Assert Redis `maxmemory-policy=noeviction` and `appendonly=yes`
+4. Start PostgreSQL 18, Redis 8.10.5 and Garage v2.6.0 S3 via Docker Compose and wait for health
+5. Assert Redis `maxmemory-policy=noeviction` and `appendonly=yes`, and verify Garage health
 6. Apply migrations to the development database, seed the demo tenant, create/migrate `webhook_delivery_test`
-7. Validate Prisma schema, lint, typecheck, run all tests, and build for production
+7. Validate Prisma schema, lint, typecheck, run all tests (unit + integration including local Garage S3), and build for production
 8. Validate `docker-compose.prod.yml` with placeholder env values and build both production Docker images
 
-`.github/workflows/deploy.yml` runs only after a successful `CI` workflow run for a push to `main` from this repository. It checks out the exact verified commit, runs `npm run db:deploy` with `PRODUCTION_DATABASE_URL`, deploys the Vercel web app, then deploys the Railway worker (`--service webhook-worker`). See [`docs/production-deployment.md`](docs/production-deployment.md).
+`.github/workflows/deploy.yml` runs only after a successful `CI` workflow run for a push to `main` from this repository. It checks out the exact verified commit, runs `npm run db:deploy` with `PRODUCTION_DATABASE_URL`, deploys the Railway worker (`--service webhook-worker`) first, then deploys the Vercel web app. Worker-before-web ensures S3-reading/archiving worker code is live before web can offload large payloads. See [`docs/production-deployment.md`](docs/production-deployment.md).
 
 ## Phase boundary
 
-Phases 1–6 are implemented. This covers Better Auth OAuth with verified-email account linking and Origin checks, session-protected dashboard, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing secrets with rotation overlap, PostgreSQL outbox, Redis-free web boundary, `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB limit, tenant-scoped idempotency including concurrent races, transactional fan-out, worker delivery with signing/SSRF protection/timeouts/no redirects/jittered retries/dead-lettering, observability APIs and dashboard views, replay one/all, read-only demo receiver, and production Docker/CI/CD hardening.
+Phases 1–7 are implemented. This covers Better Auth OAuth with verified-email account linking and Origin checks, session-protected dashboard, API key create/list/revoke, endpoint CRUD, URL safety validation, AES-256-GCM signing secrets with rotation overlap, PostgreSQL outbox, Redis-free web queue boundary, `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB limit, tenant-scoped idempotency including concurrent races, transactional fan-out, worker delivery with signing/SSRF protection/timeouts/no redirects/jittered retries/dead-lettering, observability APIs and dashboard views, replay one/all, read-only demo receiver, production Docker/CI/CD hardening, and optional Phase 7 S3-compatible offload above 32 KiB, DLQ JSON archives with retry/pending sweep, ownership-checked presigned URLs, and reference-checked orphan cleanup.
 
-Not yet implemented: S3 payload offload above 32 KiB, dead-letter archives, presigned URLs and orphan cleanup (Phase 7); automatic 5-failure auto-disable transition and per-customer Redis rate limiting (Phase 8); k6 load tests / OpenAPI docs (Phase 9). Payloads are stored inline in PostgreSQL today.
+Not yet implemented: automatic 5-failure auto-disable transition and per-customer Redis rate limiting (Phase 8); k6 load tests / OpenAPI docs (Phase 9). S3 storage is optional; if `AWS_REGION` and `S3_BUCKET` are absent, all payloads up to 256 KiB stay inline in PostgreSQL. When present, only payloads strictly over 32 KiB and DLQ archives are stored in the private bucket while PostgreSQL remains the source of truth for events, deliveries, ownership, and storage keys.
 
 ## Phase 6: Production Dockerization & Hardening
 

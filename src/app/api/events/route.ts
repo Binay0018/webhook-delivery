@@ -6,14 +6,16 @@ import { getPrisma } from "@/lib/db";
 import { AppError } from "@/lib/errors";
 import { eventPayloadTooLargeError, MAX_EVENT_BODY_BYTES } from "@/lib/events/schemas";
 import { ingestEvent } from "@/lib/events/service";
+import { getPayloadStorage } from "@/lib/storage";
 
 /**
  * Event ingestion API for tenant API keys.
  *
- * Writes PostgreSQL only (Event + Delivery rows with enqueuedAt = null). It
- * never imports Redis/BullMQ; the worker's outbox dispatcher picks rows up
- * later. Success is always 202, including idempotent replay; a replay adds
- * `Idempotent-Replayed: true`.
+ * Persists Event + Delivery rows in PostgreSQL (enqueuedAt = null) and, when
+ * optional S3 storage is configured, offloads raw bodies strictly >32 KiB
+ * before the transaction. It never imports Redis/BullMQ; the worker's outbox
+ * dispatcher picks rows up later. Success is always 202, including idempotent
+ * replay; a replay adds `Idempotent-Replayed: true`.
  */
 export async function POST(request: Request) {
   try {
@@ -38,6 +40,7 @@ export async function POST(request: Request) {
       apiKeyId: apiKey.apiKeyId,
       idempotencyKey: request.headers.get("idempotency-key"),
       bodyBytes,
+      payloadStorage: getPayloadStorage(),
     });
 
     const response = NextResponse.json({ event: result.event }, { status: 202 });

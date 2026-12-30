@@ -89,10 +89,27 @@ export const envSchema = z
     GOOGLE_CLIENT_SECRET: optionalSecret(),
     GITHUB_CLIENT_ID: optionalSecret(),
     GITHUB_CLIENT_SECRET: optionalSecret(),
+    // Optional S3-compatible payload/archive storage. S3 is enabled only when
+    // both AWS_REGION and S3_BUCKET are set; without them payloads stay inline.
     AWS_REGION: optionalSecret(),
     S3_BUCKET: optionalSecret(),
     AWS_ACCESS_KEY_ID: optionalSecret(),
     AWS_SECRET_ACCESS_KEY: optionalSecret(),
+    S3_ENDPOINT: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .refine(
+          (value) => hasProtocol(value, ["http:", "https:"]),
+          "must be an absolute http(s) URL",
+        )
+        .optional(),
+    ),
+    S3_FORCE_PATH_STYLE: z
+      .preprocess(emptyToUndefined, z.enum(["true", "false"]).default("false"))
+      .transform((value) => value === "true"),
+    S3_PRESIGN_EXPIRES_SECONDS: z.coerce.number().int().min(60).max(3600).default(300),
+    STORAGE_RETRY_DELAY_MS: z.coerce.number().int().min(100).max(3_600_000).default(30_000),
   })
   .superRefine((env, ctx) => {
     if (env.DELIVERY_BACKOFF_CAP_MS < env.DELIVERY_BACKOFF_BASE_MS) {
@@ -132,6 +149,31 @@ export const envSchema = z
         code: "custom",
         path: [env.GITHUB_CLIENT_ID ? "GITHUB_CLIENT_SECRET" : "GITHUB_CLIENT_ID"],
         message: "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be set together",
+      });
+    }
+
+    const s3Configured = Boolean(env.AWS_REGION && env.S3_BUCKET);
+    if (Boolean(env.AWS_REGION) !== Boolean(env.S3_BUCKET)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [env.AWS_REGION ? "S3_BUCKET" : "AWS_REGION"],
+        message: "AWS_REGION and S3_BUCKET must be set together",
+      });
+    }
+    if (Boolean(env.AWS_ACCESS_KEY_ID) !== Boolean(env.AWS_SECRET_ACCESS_KEY)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [
+          env.AWS_ACCESS_KEY_ID ? "AWS_SECRET_ACCESS_KEY" : "AWS_ACCESS_KEY_ID",
+        ],
+        message: "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together",
+      });
+    }
+    if (env.S3_ENDPOINT && !s3Configured) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["S3_ENDPOINT"],
+        message: "requires AWS_REGION and S3_BUCKET to be set",
       });
     }
   });

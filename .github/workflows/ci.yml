@@ -34,13 +34,14 @@ jobs:
       - name: Use local development environment
         run: cp .env.example .env
 
-      - name: Start PostgreSQL 18 and Redis 8.10.5
+      - name: Start PostgreSQL 18, Redis 8.10.5 and Garage S3
         run: docker compose up -d --wait
 
-      - name: Verify Redis keeps queue data
+      - name: Verify Redis and S3-compatible storage
         run: |
           test "$(docker compose exec -T redis redis-cli -a webhook-redis-dev --raw CONFIG GET maxmemory-policy | tail -n 1)" = "noeviction"
           test "$(docker compose exec -T redis redis-cli -a webhook-redis-dev --raw CONFIG GET appendonly | tail -n 1)" = "yes"
+          docker compose exec -T garage /garage health
 
       - name: Apply migrations and seed demo tenant
         run: |

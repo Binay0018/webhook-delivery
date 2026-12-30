@@ -52,6 +52,32 @@ services:
       retries: 12
       start_period: 5s
 
+  garage:
+    # Maintained S3-compatible object store for local payload offload, DLQ
+    # archives, presigned URLs and orphan cleanup. Production uses AWS S3 or
+    # another managed S3-compatible bucket instead of this container.
+    image: dxflrs/garage:v2.6.0
+    container_name: webhook-delivery-garage
+    restart: unless-stopped
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    environment:
+      GARAGE_CONFIG_FILE: /etc/garage.toml
+      GARAGE_DEFAULT_ACCESS_KEY: ${GARAGE_DEFAULT_ACCESS_KEY:-GK0123456789abcdef0123456789abcdef}
+      GARAGE_DEFAULT_SECRET_KEY: ${GARAGE_DEFAULT_SECRET_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      GARAGE_DEFAULT_BUCKET: ${GARAGE_DEFAULT_BUCKET:-webhook-delivery-local}
+    ports:
+      - "3900:3900"
+    volumes:
+      - ./docker/garage.toml:/etc/garage.toml:ro
+      - garage_data:/var/lib/garage
+    healthcheck:
+      test: ["CMD", "/garage", "health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
 volumes:
   postgres_data:
   redis_data:
+  garage_data:

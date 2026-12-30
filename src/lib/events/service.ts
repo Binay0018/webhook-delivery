@@ -1,16 +1,26 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   DeliveryStatus,
   Prisma,
   type PrismaClient,
 } from "@/generated/prisma/client";
-import { AppError, conflictError, parseInput } from "@/lib/errors";
+import {
+  AppError,
+  conflictError,
+  parseInput,
+  storageUnavailableError,
+} from "@/lib/errors";
 import {
   eventPayloadTooLargeError,
   ingestEventBodySchema,
   MAX_EVENT_BODY_BYTES,
   parseIdempotencyKey,
 } from "@/lib/events/schemas";
+import {
+  buildEventPayloadKey,
+  PAYLOAD_S3_THRESHOLD_BYTES,
+  type PayloadStorage,
+} from "@/lib/storage/s3";
 
 export interface IngestEventOptions {
   prisma: PrismaClient;
@@ -19,8 +29,13 @@ export interface IngestEventOptions {
   /** API key that authenticated this request. */
   apiKeyId: string | null;
   idempotencyKey: string | null | undefined;
-  /** Raw request bytes, also stored inline and later signed byte-for-byte. */
+  /** Raw request bytes, also stored inline or offloaded and signed byte-for-byte. */
   bodyBytes: Uint8Array<ArrayBuffer>;
+  /**
+   * Optional S3-compatible storage. When configured, raw bodies larger than
+   * 32 KiB are uploaded before the DB transaction and referenced by key.
+   */
+  payloadStorage?: PayloadStorage | null;
   /** Injectable clock for deterministic tests. */
   now?: Date;
 }
@@ -113,7 +128,7 @@ function decodeJsonBody(bodyBytes: Uint8Array<ArrayBuffer>): unknown {
 export async function ingestEvent(
   options: IngestEventOptions,
 ): Promise<IngestEventResult> {
-  const { prisma, userId, apiKeyId, bodyBytes } = options;
+  const { prisma, userId, apiKeyId, bodyBytes, payloadStorage = null } = options;
   const now = options.now ?? new Date();
 
   if (bodyBytes.byteLength > MAX_EVENT_BODY_BYTES) {
@@ -124,6 +139,24 @@ export async function ingestEvent(
   const parsedBody = parseInput(ingestEventBodySchema, decodeJsonBody(bodyBytes));
   const requestHash = createHash("sha256").update(bodyBytes).digest("hex");
   const rawPayload = Uint8Array.from(bodyBytes);
+  const eventId = randomUUID();
+
+  // Offload only when storage is configured. Without S3, all accepted bodies
+  // (up to 256 KiB) stay inline so the web app keeps its no-S3 behavior.
+  const shouldOffload =
+    payloadStorage !== null &&
+    rawPayload.byteLength > PAYLOAD_S3_THRESHOLD_BYTES;
+  let uploadedKey: string | null = null;
+
+  if (shouldOffload && payloadStorage) {
+    const key = buildEventPayloadKey(eventId);
+    try {
+      await payloadStorage.putObject(key, rawPayload, "application/json");
+    } catch {
+      throw storageUnavailableError();
+    }
+    uploadedKey = key;
+  }
 
   try {
     const created = await prisma.$transaction(async (tx) => {
@@ -131,13 +164,14 @@ export async function ingestEvent(
       // any endpoint fan-out work happens in the losing transaction.
       const event = await tx.event.create({
         data: {
+          id: eventId,
           userId,
           apiKeyId,
           type: parsedBody.type,
           idempotencyKey,
           requestHash,
-          payload: rawPayload,
-          payloadS3Key: null,
+          payload: uploadedKey ? null : rawPayload,
+          payloadS3Key: uploadedKey,
           payloadSize: rawPayload.byteLength,
           createdAt: now,
         },
@@ -189,6 +223,13 @@ export async function ingestEvent(
 
     return created;
   } catch (error) {
+    // A rollback (including a lost idempotency race) or any other failure must
+    // not leave the request-owned object behind. Cleanup is best-effort; the
+    // worker's orphan cleanup catches objects whose delete call also failed.
+    if (uploadedKey && payloadStorage) {
+      await payloadStorage.deleteObject(uploadedKey).catch(() => undefined);
+    }
+
     if (!isUniqueConstraintViolation(error)) throw error;
 
     const existing = await prisma.event.findUnique({

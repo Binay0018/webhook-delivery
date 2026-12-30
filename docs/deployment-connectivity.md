@@ -2,7 +2,7 @@
 
 This is the secure connectivity reference for production deployment. It covers TLS, credentials, connection limits, region matching, and the boundary between the Vercel web app and the Railway worker/PostgreSQL/Redis services.
 
-> **Implementation status:** Phase 2 implements OAuth, API keys, endpoints, signing-secret rotation, and the `Delivery.enqueuedAt` outbox column. Phase 3 implements `POST /api/events` ingestion with API-key auth, Zod validation, 256 KiB raw-body limit, tenant-scoped idempotency including concurrent races, and transactionally fanned-out `PENDING` deliveries with `enqueuedAt = NULL`; payloads are stored inline in PostgreSQL. The worker outbox dispatcher (~1s poll), periodic sweeper runner, delivery worker, demo receiver, and S3 integration arrive in later phases. S3 payload offload above 32 KiB is deferred to **Phase 7**. The connectivity decisions below are fixed now so every later phase matches the plan.
+> **Implementation status:** Phases 1–7 are implemented: OAuth/API keys/endpoints, ingestion with idempotency and 256 KiB raw-body limit, PostgreSQL outbox dispatcher, BullMQ worker with HMAC signing/retries/DLQ/replay/demo receiver, dashboard/metrics, and optional S3-compatible storage. Phase 7 adds byte-for-byte offload for raw bodies **over 32 KiB**, worker reads from S3, DLQ JSON archive with retry/pending-archive sweep, ownership-checked short-lived presigned download URLs, orphan cleanup, and a local Garage S3-compatible Docker service. Automatic 5-dead-letter `AUTO_DISABLED` and per-customer Redis rate limiting remain **Phase 8**; k6/OpenAPI remain **Phase 9**.
 
 ## Why there is no web-to-worker bridge
 
@@ -51,13 +51,13 @@ Instead, **Vercel writes PostgreSQL only**. The committed `Delivery` row itself 
                     │                          Customer webhook endpoints
                     │
                     │                    ┌─────────────────────────────┐
-                    └───────────────────▶│  AWS S3 (private, us-east-1)│
-                                         │  large payloads / DLQ archive│
-                                         │  (Phase 7; Phase 3 inline)   │
+                    └───────────────────▶│  S3-compatible private bucket│
+                                         │  >32 KiB payloads / DLQ JSON │
+                                         │  (optional Phase 7 feature)  │
                                          └─────────────────────────────┘
 ```
 
-Solid lines are production traffic. The worker connects to S3 over the public AWS endpoint with an IAM role, or later via a VPC endpoint if the worker is placed in AWS. The key rule is that **no arrow exists from Vercel to Redis or the worker**.
+Solid lines are production traffic. Both web (offload upload + presigned GET generation) and worker (payload read, DLQ archive, orphan cleanup) access the private bucket with a scoped IAM identity; the worker-only Redis rule still holds. The key rule is that **no arrow exists from Vercel to Redis or the worker**.
 
 ## 1. Regions and latency
 
@@ -107,7 +107,7 @@ Endpoint.status = ACTIVE
 User.isDemo = false
 ```
 
-- **Ingest** (`POST /api/events`, Phase 3, implemented): after API-key auth, Idempotency-Key/Zod validation, and the 256 KiB raw-body check, one transaction inserts `Event` and fans out `Delivery` rows for **all** tenant endpoints (including `DISABLED` and `AUTO_DISABLED`, whose rows stay paused because they are not `ACTIVE`) with `enqueuedAt = NULL`, `status = PENDING`, and `nextAttemptAt = now`. The raw request body is stored byte-for-byte inline in `Event.payload` (`payloadS3Key = NULL` until Phase 7), and `requestHash` is SHA-256 of the raw bytes. Success is `202`. The unique `(userId, idempotencyKey)` index arbitrates concurrent requests: a same-hash duplicate returns the existing event + `Idempotent-Replayed: true` without creating new deliveries; a different hash returns `409`.
+- **Ingest** (`POST /api/events`, Phases 3 + 7, implemented): after API-key auth, Idempotency-Key/Zod validation, and the 256 KiB raw-body check, the raw request body is stored byte-for-byte. When S3 is configured and the body is strictly larger than 32 KiB, the web app uploads it first to a request-owned key `events/<eventId>` and then persists `Event.payload = NULL`, `payloadS3Key = key`; bodies at or below 32 KiB (and all bodies when S3 is unconfigured) stay inline in `Event.payload` with `payloadS3Key = NULL`. One transaction inserts `Event` and fans out `Delivery` rows for **all** tenant endpoints (including `DISABLED` and `AUTO_DISABLED`, whose rows stay paused because they are not `ACTIVE`) with `enqueuedAt = NULL`, `status = PENDING`, and `nextAttemptAt = now`. `requestHash` is SHA-256 of the raw bytes. Success is `202`. The unique `(userId, idempotencyKey)` index arbitrates concurrent requests: a same-hash duplicate returns the existing event + `Idempotent-Replayed: true` without creating new deliveries, and the losing request deletes its own uploaded object best-effort; a different hash returns `409`. An upload failure returns `503 storage_unavailable` and writes no event row.
 - **Replay** (later phase): creates/rearms pending delivery rows with `enqueuedAt = NULL` for `ACTIVE` endpoints.
 - **Re-enable** (Phase 2, implemented): one transaction sets the endpoint to `ACTIVE`, resets `consecutiveFailures` and disabled metadata, and executes `Delivery.updateMany({ status: PENDING, endpointId }, { enqueuedAt: null })`.
 - The web app makes **no Redis call and no call to the worker**. Once the transaction commits, the request is done.
@@ -201,7 +201,7 @@ Web/Vercel must not have `REDIS_URL` set. The web environment parser ignores it 
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional pair | not needed | OAuth provider. |
 | `DELIVERY_*`, `SWEEPER_*`, `WORKER_*` | ignored | set | Retry/sweeper/worker tuning. |
 | `PORT` | platform-managed | `3001` | Railway health-check port; worker binds `/healthz` to `PORT` when set, otherwise `WORKER_HEALTH_PORT`. |
-| `AWS_REGION`, `S3_BUCKET` | not needed | set in Phase 7 | Phase 3 stores payloads inline; later S3 offload uses IAM role over static keys. |
+| `AWS_REGION`, `S3_BUCKET`, `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_PRESIGN_EXPIRES_SECONDS`, `STORAGE_RETRY_DELAY_MS` | optional (enable only after worker) | optional (configure first) | Phase 7 feature gate. Enable/deploy on worker first and confirm `worker_started` logs `s3Configured=true`, then enable on web. Omit static keys when using a runtime IAM role. |
 
 Removed from the design: `INTERNAL_ENQUEUE_SECRET` (the HTTPS bridge no longer exists) and any Vercel Redis variables.
 
@@ -212,14 +212,17 @@ Credential handling rules:
 - Rotate `BETTER_AUTH_SECRET` by invalidating sessions; rotating `ENCRYPTION_KEY` requires re-encrypting `EndpointSecret` ciphertexts in a planned migration because the key is not stored alongside the data.
 - API keys are shown once and stored as SHA-256 hashes; signing secrets are encrypted AES-256-GCM and never returned after creation/rotation.
 
-## 7. S3 (Phase 7; Phase 3 stores payloads inline)
+## 7. S3-compatible storage (Phase 7, implemented)
 
-Phase 3 keeps every accepted payload (up to the 256 KiB request cap) inline in `Event.payload` with `payloadS3Key = NULL`; no S3 client or AWS env var is used by the web app yet. The connectivity plan for Phase 7 is unchanged:
+Storage is an optional feature gate (`AWS_REGION` + `S3_BUCKET`); absence keeps the app on inline-only behavior up to 256 KiB and boots without S3. This is what lets the Phase 7 branch merge to `main` without breaking a deployment that has no bucket configured.
 
-- Private bucket, Block Public Access enabled, SSE enabled.
-- In Phase 7, move payloads above 32 KiB and dead-letter archives to S3 under request-owned unique keys; keep raw-body signing byte-for-byte compatible.
-- Use an IAM role/policy scoped to the bucket; avoid static keys where possible.
-- If a payload upload fails after the database transaction failed/rolled back, delete the losing object best-effort.
+- **Bucket security:** private bucket, Block Public Access enabled, default SSE enabled, no public objects. Access only through the configured runtime identity/static scoped key. Local development/CI uses maintained **Garage v2.6.0** in Docker Compose; production uses a managed S3-compatible service.
+- **Keys:** large event bodies use `events/<eventId>`; dead-letter archives use `dead-letters/<deliveryId>/run-<runNumber>.json`. Both `Event.payloadS3Key` and `DeadLetter.archiveS3Key` are unique nullable indexes, also used by cleanup reference checks.
+- **Offload threshold:** raw body `> 32 KiB` goes to S3 byte-for-byte; `<= 32 KiB` stays inline. The worker reconstructs the exact raw bytes before HMAC signing, so signatures are identical to inline delivery. Payload size is verified against `Event.payloadSize` before sending.
+- **Failure ownership:** an S3 read error, payload-size mismatch, or missing worker S3 configuration is our infrastructure failure. The worker persists a delayed `nextAttemptAt`, calls BullMQ `moveToDelayed` + `DelayedError`, and writes **no DeliveryAttempt row and no attempt-count increment**, never dead-letters, and never increments the endpoint's auto-disable failure counter. It retries until storage is available/configured. S3 upload errors at ingestion return retryable `503 storage_unavailable`; DLQ archive failures are retried inline and later by the worker's pending-archive sweep without changing delivery state.
+- **Rollout order:** apply additive migrations, deploy the worker code with S3 config first and verify `worker_started` `"s3Configured":true`, then deploy/enable the web app with S3 config. CD deploys worker before web. Enabling S3 on web before the worker is configured does not lose events but pauses large-event deliveries as storage retries.
+- **Presigned downloads:** `GET /api/events/[id]/payload` and `GET /api/dead-letters/[id]/archive` require a dashboard session, prove tenant ownership in PostgreSQL before signing, and return short-lived URLs (`S3_PRESIGN_EXPIRES_SECONDS`, default 300) with `Cache-Control: no-store`. Cross-tenant/missing IDs return `404`.
+- **Orphan cleanup:** ingestion best-effort deletes its uploaded object on rollback/duplicate race; the worker's hourly leader-locked sweep lists `events/` and `dead-letters/`, queries PostgreSQL for all page keys before deleting, and removes only objects older than the 24h grace period with no `Event.payloadS3Key`/`DeadLetter.archiveS3Key` reference.
 
 ## 8. Post-deploy smoke checks
 
@@ -227,9 +230,10 @@ Phase 3 keeps every accepted payload (up to the 256 KiB request cap) inline in `
 2. `GET https://<app>/api/endpoints` without a session returns `401`.
 3. OAuth callback URLs in GitHub/Google point at `https://<app>/api/auth/callback/{github,google}`.
 4. Sign in, create an endpoint, and verify a new `Endpoint` and encrypted `EndpointSecret` row exist in PostgreSQL.
-5. Create an API key and `POST /api/events` with `Authorization: Bearer whk_...` and `Idempotency-Key`; expect `202`, verify the `Event` row has inline `payload`, `payloadS3Key IS NULL`, and `Delivery` rows exist for all tenant endpoints with `status = 'PENDING'` and `enqueuedAt IS NULL`. Retrying the same key/body returns `202` with `Idempotent-Replayed: true`; a different body returns `409`.
+5. Create an API key and `POST /api/events` with `Authorization: Bearer whk_...` and `Idempotency-Key`; expect `202`. For a small body, verify `Event.payload` is inline and `payloadS3Key IS NULL`; for a >32 KiB body with S3 enabled, verify `payload IS NULL`, `payloadS3Key` starts with `events/`, and the exact bytes are in the private bucket. Verify `Delivery` rows exist for all tenant endpoints with `status = 'PENDING'` and `enqueuedAt IS NULL`. Retrying the same key/body returns `202` with `Idempotent-Replayed: true`; a different body returns `409`.
 6. Confirm Vercel environment variables contain no `REDIS_URL` and no bridge secret.
 7. After the worker phase: create a pending delivery with `enqueuedAt = NULL`, confirm the outbox dispatcher sets `enqueuedAt` and adds the BullMQ job within about 1–2 seconds, and confirm killing Redis/worker state is repaired by the sweeper.
+8. If S3 is enabled: confirm worker startup logs `s3Configured=true` before web storage was enabled, a >32 KiB event delivers byte-for-byte with valid HMAC, a dead letter gets a JSON archive under `dead-letters/` with `archiveS3Key`, presigned payload/archive URLs return `404` for another session, and `GET /api/events/<inline-id>/payload` returns `409 payload_not_offloaded`.
 
 ## 9. Residual risks and mitigations
 
@@ -241,7 +245,8 @@ Phase 3 keeps every accepted payload (up to the 256 KiB request cap) inline in `
 | Dispatcher polling load | Partial index on only un-enqueued pending rows, bounded batch, keyset pagination. |
 | Worker crash mid-attempt | Row stays `PENDING`; BullMQ stalled-job recovery plus sweeper deterministic-ID repair re-enqueue. |
 | Redis data loss | `noeviction`, AOF everysec, persistent volume, password auth, private network, startup assertions; PostgreSQL can rebuild queue state for pending deliveries. |
-| Inline payload growth in PostgreSQL | Hard 256 KiB raw-body cap per event until Phase 7; Phase 7 moves payloads above 32 KiB to private S3. |
+| Inline payload growth in PostgreSQL | Hard 256 KiB raw-body cap per event; with S3 configured, bodies above 32 KiB are offloaded to the private bucket, and orphan cleanup removes unreferenced uploads after a 24h safety grace. |
+| S3 outage or missing worker storage config | Treated as our infrastructure failure: delivery is delayed/retried without consuming attempts or auto-disable counts, and offloaded events are never dead-lettered due to storage. Roll out worker storage config before enabling web offload. |
 | Signing secret exposure | AES-256-GCM encryption at rest, show-once plaintext, rotation with configurable overlap, no secret logging. |
 | DNS rebinding / SSRF | Creation-time URL checks are not sufficient; worker must resolve and vet every address at send time and pin the vetted lookup (no redirects, no proxy). |
 

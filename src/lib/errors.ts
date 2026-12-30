@@ -24,6 +24,15 @@ export function conflictError(message: string): AppError {
   return new AppError(409, "conflict", message);
 }
 
+/** Our payload/archive object store is unavailable; callers may retry later. */
+export function storageUnavailableError(): AppError {
+  return new AppError(
+    503,
+    "storage_unavailable",
+    "Payload storage is temporarily unavailable.",
+  );
+}
+
 /** Validate unknown JSON input and throw a single readable 422 AppError. */
 export function parseInput<T>(schema: ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);

@@ -34,7 +34,8 @@ import { getIntegrationEnv } from "../helpers/integration";
 
 jest.setTimeout(30_000);
 
-const testUserId = `test-user-${randomUUID()}`;
+const SWEEPER_TEST_USER_PREFIX = "sweeper-test-";
+const testUserId = `${SWEEPER_TEST_USER_PREFIX}${randomUUID()}`;
 const extraUserIds: string[] = [];
 
 let prisma: PrismaClient;
@@ -55,6 +56,22 @@ async function cleanupUser(userId: string): Promise<void> {
 async function cleanupTestUsers(): Promise<void> {
   for (const userId of [testUserId, ...extraUserIds]) {
     await cleanupUser(userId);
+  }
+  extraUserIds.length = 0;
+}
+
+/**
+ * Removes only rows owned by users created by this test file (identified by
+ * the sweeper-test- prefix). It is safe to run beforeAll even if a previous
+ * run crashed mid-test, and never touches rows belonging to other tests.
+ */
+async function cleanupUsersCreatedByThisFile(): Promise<void> {
+  const users = await prisma.user.findMany({
+    where: { id: { startsWith: SWEEPER_TEST_USER_PREFIX } },
+    select: { id: true },
+  });
+  for (const user of users) {
+    await cleanupUser(user.id);
   }
   extraUserIds.length = 0;
 }
@@ -184,18 +201,17 @@ beforeAll(async () => {
   const env = getIntegrationEnv();
   redisUrl = env.redisUrl;
   prisma = createPrismaClient(env.databaseUrl, { maxConnections: 3 });
-  // Sweep counts must reflect only rows created by these tests; purge any
-  // leftover Delivery rows from earlier runs.
-  await prisma.delivery.deleteMany({});
+  // Sweep counts must reflect only rows created by these tests; clean up
+  // leftovers from earlier runs of this file only (scoped by user prefix).
+  await cleanupUsersCreatedByThisFile();
   redisConnection = createRedisConnection(env.redisUrl);
   await redisConnection.ping();
   queue = createDeliveryQueue(redisConnection, queuePrefix);
 });
 
 beforeEach(async () => {
-  await cleanupTestUsers();
-  // Drop any leftover Delivery rows so sweep counts are deterministic.
-  await prisma.delivery.deleteMany({});
+  // Clean only rows created by this test file so sweep counts are deterministic.
+  await cleanupUsersCreatedByThisFile();
   await ensureUser(testUserId, false);
   await queue.obliterate({ force: true });
 });
@@ -377,7 +393,7 @@ describe("sweeper recovery (DB-before-queue)", () => {
       nextAttemptAt: overdueAt,
     });
 
-    const demoUserId = `test-demo-${randomUUID()}`;
+    const demoUserId = `${SWEEPER_TEST_USER_PREFIX}demo-${randomUUID()}`;
     extraUserIds.push(demoUserId);
     await ensureUser(demoUserId, true);
     const demo = await createDelivery({

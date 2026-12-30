@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   deploy:
-    name: Migrate, deploy web and worker
+    name: Migrate, deploy worker and web
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -45,6 +45,13 @@ jobs:
           DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
         run: npm run db:deploy
 
+      # Worker deploys before web so new code can read/archive S3 payloads
+      # before the web app can start offloading new events.
+      - name: Deploy worker to Railway
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: npx --yes @railway/cli@latest up --service webhook-worker
+
       - name: Install Vercel CLI
         run: npm install --global vercel@latest
 
@@ -57,8 +64,3 @@ jobs:
           vercel pull --yes --environment=production
           vercel build --prod
           vercel deploy --prebuilt --prod
-
-      - name: Deploy worker to Railway
-        env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-        run: npx --yes @railway/cli@latest up --service webhook-worker

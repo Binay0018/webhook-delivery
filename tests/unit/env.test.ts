@@ -26,6 +26,11 @@ describe("parseEnv (web/API)", () => {
     expect(env.WORKER_CONCURRENCY).toBe(10);
     expect(env.ALLOW_LOCALHOST_WEBHOOKS).toBe(false);
     expect(env.SIGNING_SECRET_OVERLAP_HOURS).toBe(24);
+    expect(env.AWS_REGION).toBeUndefined();
+    expect(env.S3_BUCKET).toBeUndefined();
+    expect(env.S3_FORCE_PATH_STYLE).toBe(false);
+    expect(env.S3_PRESIGN_EXPIRES_SECONDS).toBe(300);
+    expect(env.STORAGE_RETRY_DELAY_MS).toBe(30_000);
   });
 
   test("accepts short retry overrides for tests, k6 and demos", () => {
@@ -161,6 +166,81 @@ describe("parseEnv (web/API)", () => {
     });
     expect(env.GOOGLE_CLIENT_ID).toBe("google-id");
     expect(env.GITHUB_CLIENT_SECRET).toBe("github-secret");
+  });
+
+  test("parses complete S3-compatible storage settings, including local endpoint", () => {
+    const env = parseEnv({
+      ...MINIMAL_ENV,
+      AWS_REGION: "garage",
+      S3_BUCKET: "webhook-delivery-local",
+      S3_ENDPOINT: "http://localhost:3900",
+      S3_FORCE_PATH_STYLE: "true",
+      AWS_ACCESS_KEY_ID: "local-key",
+      AWS_SECRET_ACCESS_KEY: "local-secret",
+      S3_PRESIGN_EXPIRES_SECONDS: "120",
+      STORAGE_RETRY_DELAY_MS: "500",
+    });
+
+    expect(env.AWS_REGION).toBe("garage");
+    expect(env.S3_BUCKET).toBe("webhook-delivery-local");
+    expect(env.S3_ENDPOINT).toBe("http://localhost:3900");
+    expect(env.S3_FORCE_PATH_STYLE).toBe(true);
+    expect(env.S3_PRESIGN_EXPIRES_SECONDS).toBe(120);
+    expect(env.STORAGE_RETRY_DELAY_MS).toBe(500);
+  });
+
+  test("allows AWS role-based S3 config without static credentials", () => {
+    const env = parseEnv({
+      ...MINIMAL_ENV,
+      AWS_REGION: "us-east-1",
+      S3_BUCKET: "private-webhook-bucket",
+    });
+    expect(env.AWS_ACCESS_KEY_ID).toBeUndefined();
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+  });
+
+  test("rejects partial or malformed S3 configuration", () => {
+    expect(() => parseEnv({ ...MINIMAL_ENV, AWS_REGION: "us-east-1" })).toThrow(
+      /S3_BUCKET.*AWS_REGION.*set together|S3_BUCKET/,
+    );
+    expect(() => parseEnv({ ...MINIMAL_ENV, S3_BUCKET: "bucket" })).toThrow(
+      /AWS_REGION/,
+    );
+    expect(() =>
+      parseEnv({
+        ...MINIMAL_ENV,
+        AWS_REGION: "us-east-1",
+        S3_BUCKET: "bucket",
+        AWS_ACCESS_KEY_ID: "only-key",
+      }),
+    ).toThrow(/AWS_SECRET_ACCESS_KEY/);
+    expect(() =>
+      parseEnv({ ...MINIMAL_ENV, S3_ENDPOINT: "http://localhost:3900" }),
+    ).toThrow(/S3_ENDPOINT/);
+    expect(() =>
+      parseEnv({
+        ...MINIMAL_ENV,
+        AWS_REGION: "us-east-1",
+        S3_BUCKET: "bucket",
+        S3_ENDPOINT: "ftp://storage.example.com",
+      }),
+    ).toThrow(/S3_ENDPOINT/);
+    expect(() =>
+      parseEnv({
+        ...MINIMAL_ENV,
+        AWS_REGION: "us-east-1",
+        S3_BUCKET: "bucket",
+        S3_PRESIGN_EXPIRES_SECONDS: "30",
+      }),
+    ).toThrow(/S3_PRESIGN_EXPIRES_SECONDS/);
+    expect(() =>
+      parseEnv({
+        ...MINIMAL_ENV,
+        AWS_REGION: "us-east-1",
+        S3_BUCKET: "bucket",
+        STORAGE_RETRY_DELAY_MS: "10",
+      }),
+    ).toThrow(/STORAGE_RETRY_DELAY_MS/);
   });
 });
 
