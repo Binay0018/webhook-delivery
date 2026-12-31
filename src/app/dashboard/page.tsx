@@ -18,12 +18,15 @@ export default async function DashboardPage() {
   const now = new Date();
   const maxAttempts = getServerEnv().DELIVERY_MAX_ATTEMPTS;
 
-  const [overview, metrics, recentFailures, recentPage] = await Promise.all([
-    getOverviewData(prisma, user.id, now),
-    getTenantMetrics(prisma, user.id),
-    listTenantDeliveries(prisma, user.id, { status: "DEAD_LETTER", limit: 4 }),
-    listTenantDeliveriesPage(prisma, user.id, { limit: 5 }),
-  ]);
+  // Load one section at a time; overview and metrics cap their own query
+  // fan-out internally so a small DATABASE_POOL_MAX is not exhausted.
+  const overview = await getOverviewData(prisma, user.id, now);
+  const metrics = await getTenantMetrics(prisma, user.id);
+  const recentFailures = await listTenantDeliveries(prisma, user.id, {
+    status: "DEAD_LETTER",
+    limit: 4,
+  });
+  const recentPage = await listTenantDeliveriesPage(prisma, user.id, { limit: 5 });
 
   return (
     <div className="space-y-6">

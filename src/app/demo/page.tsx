@@ -15,11 +15,10 @@ import {
   getTimeWindowAnchor,
 } from "@/lib/observability/overview";
 import {
-  getTenantDeliveryDetail,
+  getTenantDeliveryDetails,
   getTenantMetrics,
   listTenantDeliveries,
   listTenantDeliveriesPage,
-  type DeliveryDetailDto,
 } from "@/lib/observability/service";
 
 export const dynamic = "force-dynamic";
@@ -36,25 +35,27 @@ export default async function DemoDashboardPage() {
   const windowEnd = anchor ? new Date(anchor.getTime() + 1) : new Date();
   const anchorIso = anchor ? anchor.toISOString() : null;
 
-  const [overview, metrics, recentFailures, deliveriesPage, endpoints, deadLetters] =
-    await Promise.all([
-      getOverviewData(prisma, DEMO_USER_ID, windowEnd),
-      getTenantMetrics(prisma, DEMO_USER_ID),
-      listTenantDeliveries(prisma, DEMO_USER_ID, { status: "DEAD_LETTER", limit: 4 }),
-      listTenantDeliveriesPage(prisma, DEMO_USER_ID, { limit: 50 }),
-      listEndpoints(prisma, DEMO_USER_ID),
-      listOpenDeadLetters(prisma, DEMO_USER_ID),
-    ]);
+  // Each loader stays bounded or sequential so a small connection pool is not
+  // flooded by one page render. Overview queries are capped internally.
+  const overview = await getOverviewData(prisma, DEMO_USER_ID, windowEnd);
+  const metrics = await getTenantMetrics(prisma, DEMO_USER_ID);
+  const recentFailures = await listTenantDeliveries(prisma, DEMO_USER_ID, {
+    status: "DEAD_LETTER",
+    limit: 4,
+  });
+  const deliveriesPage = await listTenantDeliveriesPage(prisma, DEMO_USER_ID, {
+    limit: 50,
+  });
   const deliveries = deliveriesPage.deliveries;
+  const endpoints = await listEndpoints(prisma, DEMO_USER_ID);
+  const deadLetters = await listOpenDeadLetters(prisma, DEMO_USER_ID);
 
-  const detailEntries = await Promise.all(
-    deliveries.map(async (item) => {
-      const detail = await getTenantDeliveryDetail(prisma, DEMO_USER_ID, item.id);
-      return [item.id, detail] as const;
-    }),
+  // Load all inspect panels for this page in one query instead of N+1.
+  const preloadedDetails = await getTenantDeliveryDetails(
+    prisma,
+    DEMO_USER_ID,
+    deliveries.map((item) => item.id),
   );
-  const preloadedDetails: Record<string, DeliveryDetailDto> =
-    Object.fromEntries(detailEntries);
 
   return (
     <DashboardShell

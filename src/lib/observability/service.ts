@@ -8,6 +8,7 @@ import {
   type PrismaClient,
 } from "@/generated/prisma/client";
 import { notFoundError, parseInput, validationError } from "@/lib/errors";
+import { createQueryLimiter } from "@/lib/query-limiter";
 
 export interface TenantMetricsDto {
   queueDepth: number;
@@ -183,6 +184,7 @@ export async function getTenantMetrics(
   prisma: PrismaClient,
   userId: string,
 ): Promise<TenantMetricsDto> {
+  const run = createQueryLimiter();
   const [
     queueDepth,
     pausedCount,
@@ -191,45 +193,57 @@ export async function getTenantMetrics(
     openDeadLetterCount,
     p95Rows,
   ] = await Promise.all([
-    prisma.delivery.count({
-      where: {
-        event: { userId },
-        status: DeliveryStatus.PENDING,
-        endpoint: { status: EndpointStatus.ACTIVE },
-      },
-    }),
-    prisma.delivery.count({
-      where: {
-        event: { userId },
-        status: DeliveryStatus.PENDING,
-        endpoint: { status: { in: [EndpointStatus.DISABLED, EndpointStatus.AUTO_DISABLED] } },
-      },
-    }),
-    prisma.delivery.count({
-      where: {
-        event: { userId },
-        status: DeliveryStatus.SUCCEEDED,
-      },
-    }),
-    prisma.delivery.count({
-      where: {
-        event: { userId },
-        status: DeliveryStatus.DEAD_LETTER,
-      },
-    }),
-    prisma.deadLetter.count({
-      where: {
-        status: DeadLetterStatus.OPEN,
-        delivery: { event: { userId } },
-      },
-    }),
-    prisma.$queryRaw<Array<{ p95: number | null }>>`
-      SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY da."latencyMs") AS p95
-      FROM "DeliveryAttempt" da
-      JOIN "Delivery" d ON d."id" = da."deliveryId"
-      JOIN "Event" e ON e."id" = d."eventId"
-      WHERE e."userId" = ${userId} AND da."latencyMs" IS NOT NULL
-    `,
+    run(() =>
+      prisma.delivery.count({
+        where: {
+          event: { userId },
+          status: DeliveryStatus.PENDING,
+          endpoint: { status: EndpointStatus.ACTIVE },
+        },
+      }),
+    ),
+    run(() =>
+      prisma.delivery.count({
+        where: {
+          event: { userId },
+          status: DeliveryStatus.PENDING,
+          endpoint: { status: { in: [EndpointStatus.DISABLED, EndpointStatus.AUTO_DISABLED] } },
+        },
+      }),
+    ),
+    run(() =>
+      prisma.delivery.count({
+        where: {
+          event: { userId },
+          status: DeliveryStatus.SUCCEEDED,
+        },
+      }),
+    ),
+    run(() =>
+      prisma.delivery.count({
+        where: {
+          event: { userId },
+          status: DeliveryStatus.DEAD_LETTER,
+        },
+      }),
+    ),
+    run(() =>
+      prisma.deadLetter.count({
+        where: {
+          status: DeadLetterStatus.OPEN,
+          delivery: { event: { userId } },
+        },
+      }),
+    ),
+    run(() =>
+      prisma.$queryRaw<Array<{ p95: number | null }>>`
+        SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY da."latencyMs") AS p95
+        FROM "DeliveryAttempt" da
+        JOIN "Delivery" d ON d."id" = da."deliveryId"
+        JOIN "Event" e ON e."id" = d."eventId"
+        WHERE e."userId" = ${userId} AND da."latencyMs" IS NOT NULL
+      `,
+    ),
   ]);
 
   const completedTotal = succeededCount + deadLetterCount;
@@ -410,35 +424,25 @@ export async function listDeliveryAttemptsPage(
   };
 }
 
-export async function getTenantDeliveryDetail(
-  prisma: PrismaClient,
-  userId: string,
-  deliveryId: string,
-): Promise<DeliveryDetailDto> {
-  const row = await prisma.delivery.findFirst({
-    where: {
-      id: deliveryId,
-      event: { userId },
-    },
-    include: {
-      event: {
-        select: { id: true, type: true, idempotencyKey: true, payloadSize: true },
-      },
-      endpoint: { select: { id: true, name: true, url: true, status: true } },
-      attempts: {
-        orderBy: [{ runNumber: "desc" }, { attemptNumber: "desc" }],
-        take: DETAIL_ATTEMPTS_PAGE_SIZE + 1,
-      },
-      deadLetters: {
-        orderBy: { createdAt: "desc" },
-      },
-    },
-  });
+const deliveryDetailInclude = {
+  event: {
+    select: { id: true, type: true, idempotencyKey: true, payloadSize: true },
+  },
+  endpoint: { select: { id: true, name: true, url: true, status: true } },
+  attempts: {
+    orderBy: [{ runNumber: "desc" }, { attemptNumber: "desc" }],
+    take: DETAIL_ATTEMPTS_PAGE_SIZE + 1,
+  },
+  deadLetters: {
+    orderBy: { createdAt: "desc" },
+  },
+} satisfies Prisma.DeliveryInclude;
 
-  if (!row) {
-    throw notFoundError();
-  }
+type DeliveryDetailRow = Prisma.DeliveryGetPayload<{
+  include: typeof deliveryDetailInclude;
+}>;
 
+function toDeliveryDetailDto(row: DeliveryDetailRow): DeliveryDetailDto {
   const hasMoreAttempts = row.attempts.length > DETAIL_ATTEMPTS_PAGE_SIZE;
   const attemptRows = hasMoreAttempts
     ? row.attempts.slice(0, DETAIL_ATTEMPTS_PAGE_SIZE)
@@ -502,4 +506,48 @@ export async function getTenantDeliveryDetail(
       replayedAt: dl.replayedAt?.toISOString() ?? null,
     })),
   };
+}
+
+export async function getTenantDeliveryDetail(
+  prisma: PrismaClient,
+  userId: string,
+  deliveryId: string,
+): Promise<DeliveryDetailDto> {
+  const row = await prisma.delivery.findFirst({
+    where: {
+      id: deliveryId,
+      event: { userId },
+    },
+    include: deliveryDetailInclude,
+  });
+
+  if (!row) {
+    throw notFoundError();
+  }
+
+  return toDeliveryDetailDto(row);
+}
+
+/**
+ * Loads detail panels for a page of deliveries in one tenant-scoped query.
+ * The read-only /demo page cannot fetch details on demand through the
+ * session-protected API, so batching avoids an N+1 burst against the pool.
+ */
+export async function getTenantDeliveryDetails(
+  prisma: PrismaClient,
+  userId: string,
+  deliveryIds: string[],
+): Promise<Record<string, DeliveryDetailDto>> {
+  const uniqueIds = Array.from(new Set(deliveryIds));
+  if (uniqueIds.length === 0) return {};
+
+  const rows = await prisma.delivery.findMany({
+    where: {
+      id: { in: uniqueIds },
+      event: { userId },
+    },
+    include: deliveryDetailInclude,
+  });
+
+  return Object.fromEntries(rows.map((row) => [row.id, toDeliveryDetailDto(row)]));
 }

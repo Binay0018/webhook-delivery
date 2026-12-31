@@ -4,6 +4,7 @@ import {
   EndpointStatus,
   type PrismaClient,
 } from "@/generated/prisma/client";
+import { createQueryLimiter, type QueryLimiter } from "@/lib/query-limiter";
 
 /**
  * OVERVIEW WINDOW TIMESTAMP
@@ -29,6 +30,12 @@ const DAY_MS = 24 * HOUR_MS;
 export const OVERVIEW_WINDOW_MS = DAY_MS;
 export const OUTCOME_BUCKET_COUNT = 6;
 export const OUTCOME_BUCKET_MS = 4 * HOUR_MS;
+/** Leaves at least one pool connection free for the rest of the page. */
+export const OVERVIEW_QUERY_CONCURRENCY = 2;
+
+function createOverviewQueryLimiter(): QueryLimiter {
+  return createQueryLimiter(OVERVIEW_QUERY_CONCURRENCY);
+}
 
 export const VOLUME_RANGE_CONFIG = {
   "24h": { durationMs: DAY_MS, bucketMs: HOUR_MS, bucketCount: 24 },
@@ -172,15 +179,18 @@ async function getDeliveryStatusCounts(
   userId: string,
   start: Date,
   end: Date,
+  run: QueryLimiter,
 ): Promise<Record<DeliveryStatus, number>> {
-  const rows = await prisma.delivery.groupBy({
-    by: ["status"],
-    where: {
-      event: { userId },
-      createdAt: { gte: start, lt: end },
-    },
-    _count: { _all: true },
-  });
+  const rows = await run(() =>
+    prisma.delivery.groupBy({
+      by: ["status"],
+      where: {
+        event: { userId },
+        createdAt: { gte: start, lt: end },
+      },
+      _count: { _all: true },
+    }),
+  );
 
   const counts: Record<DeliveryStatus, number> = {
     [DeliveryStatus.PENDING]: 0,
@@ -198,24 +208,28 @@ async function getP95Latency(
   userId: string,
   start: Date,
   end: Date,
+  run: QueryLimiter,
 ): Promise<number | null> {
-  const rows = await prisma.$queryRaw<Array<{ p95: number | string | null }>>`
-    SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY da."latencyMs") AS p95
-    FROM "DeliveryAttempt" da
-    JOIN "Delivery" d ON d."id" = da."deliveryId"
-    JOIN "Event" e ON e."id" = d."eventId"
-    WHERE e."userId" = ${userId}
-      AND da."latencyMs" IS NOT NULL
-      AND da."startedAt" >= ${start.toISOString()}::timestamp
-      AND da."startedAt" < ${end.toISOString()}::timestamp
-  `;
+  const rows = await run(() =>
+    prisma.$queryRaw<Array<{ p95: number | string | null }>>`
+      SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY da."latencyMs") AS p95
+      FROM "DeliveryAttempt" da
+      JOIN "Delivery" d ON d."id" = da."deliveryId"
+      JOIN "Event" e ON e."id" = d."eventId"
+      WHERE e."userId" = ${userId}
+        AND da."latencyMs" IS NOT NULL
+        AND da."startedAt" >= ${start.toISOString()}::timestamp
+        AND da."startedAt" < ${end.toISOString()}::timestamp
+    `,
+  );
   return toP95(rows);
 }
 
-export async function getOverviewSummary(
+async function getOverviewSummaryWithLimiter(
   prisma: PrismaClient,
   userId: string,
-  options: { now?: Date } = {},
+  options: { now?: Date },
+  run: QueryLimiter,
 ): Promise<OverviewSummaryDto> {
   const end = options.now ?? new Date();
   const start = new Date(end.getTime() - OVERVIEW_WINDOW_MS);
@@ -223,15 +237,17 @@ export async function getOverviewSummary(
 
   const [currentCounts, previousCounts, currentP95, previousP95, endpointGroups] =
     await Promise.all([
-      getDeliveryStatusCounts(prisma, userId, start, end),
-      getDeliveryStatusCounts(prisma, userId, previousStart, start),
-      getP95Latency(prisma, userId, start, end),
-      getP95Latency(prisma, userId, previousStart, start),
-      prisma.endpoint.groupBy({
-        by: ["status"],
-        where: { userId },
-        _count: { _all: true },
-      }),
+      getDeliveryStatusCounts(prisma, userId, start, end, run),
+      getDeliveryStatusCounts(prisma, userId, previousStart, start, run),
+      getP95Latency(prisma, userId, start, end, run),
+      getP95Latency(prisma, userId, previousStart, start, run),
+      run(() =>
+        prisma.endpoint.groupBy({
+          by: ["status"],
+          where: { userId },
+          _count: { _all: true },
+        }),
+      ),
     ]);
 
   const totalDeliveries =
@@ -290,32 +306,48 @@ export async function getOverviewSummary(
   };
 }
 
-export async function getAttemptVolumeSeries(
+export async function getOverviewSummary(
+  prisma: PrismaClient,
+  userId: string,
+  options: { now?: Date } = {},
+): Promise<OverviewSummaryDto> {
+  return getOverviewSummaryWithLimiter(
+    prisma,
+    userId,
+    options,
+    createOverviewQueryLimiter(),
+  );
+}
+
+async function getAttemptVolumeSeriesWithLimiter(
   prisma: PrismaClient,
   userId: string,
   range: OverviewRange,
-  options: { now?: Date } = {},
+  options: { now?: Date },
+  run: QueryLimiter,
 ): Promise<AttemptVolumeSeriesDto> {
   const config = VOLUME_RANGE_CONFIG[range];
   const end = options.now ?? new Date();
   const start = new Date(end.getTime() - config.durationMs);
   const bucketSeconds = config.bucketMs / 1000;
 
-  const rows = await prisma.$queryRaw<Array<{ bucket: number; count: number }>>`
-    SELECT
-      FLOOR(
-        EXTRACT(EPOCH FROM (da."startedAt" - ${start.toISOString()}::timestamp))
-        / ${bucketSeconds}::double precision
-      )::int AS bucket,
-      COUNT(*)::int AS count
-    FROM "DeliveryAttempt" da
-    JOIN "Delivery" d ON d."id" = da."deliveryId"
-    JOIN "Event" e ON e."id" = d."eventId"
-    WHERE e."userId" = ${userId}
-      AND da."startedAt" >= ${start.toISOString()}::timestamp
-      AND da."startedAt" < ${end.toISOString()}::timestamp
-    GROUP BY 1
-  `;
+  const rows = await run(() =>
+    prisma.$queryRaw<Array<{ bucket: number; count: number }>>`
+      SELECT
+        FLOOR(
+          EXTRACT(EPOCH FROM (da."startedAt" - ${start.toISOString()}::timestamp))
+          / ${bucketSeconds}::double precision
+        )::int AS bucket,
+        COUNT(*)::int AS count
+      FROM "DeliveryAttempt" da
+      JOIN "Delivery" d ON d."id" = da."deliveryId"
+      JOIN "Event" e ON e."id" = d."eventId"
+      WHERE e."userId" = ${userId}
+        AND da."startedAt" >= ${start.toISOString()}::timestamp
+        AND da."startedAt" < ${end.toISOString()}::timestamp
+      GROUP BY 1
+    `,
+  );
 
   const counts = new Array<number>(config.bucketCount).fill(0);
   for (const row of rows) {
@@ -344,33 +376,49 @@ export async function getAttemptVolumeSeries(
   };
 }
 
-export async function getOutcomeSeries(
+export async function getAttemptVolumeSeries(
   prisma: PrismaClient,
   userId: string,
+  range: OverviewRange,
   options: { now?: Date } = {},
+): Promise<AttemptVolumeSeriesDto> {
+  return getAttemptVolumeSeriesWithLimiter(
+    prisma,
+    userId,
+    range,
+    options,
+    createOverviewQueryLimiter(),
+  );
+}
+
+async function getOutcomeSeriesWithLimiter(
+  prisma: PrismaClient,
+  userId: string,
+  options: { now?: Date },
+  run: QueryLimiter,
 ): Promise<OutcomeSeriesDto> {
   const end = options.now ?? new Date();
   const start = new Date(end.getTime() - OVERVIEW_WINDOW_MS);
   const bucketSeconds = OUTCOME_BUCKET_MS / 1000;
 
-  const rows = await prisma.$queryRaw<
-    Array<{ bucket: number; succeeded: number; failed: number }>
-  >`
-    SELECT
-      FLOOR(
-        EXTRACT(EPOCH FROM (d."createdAt" - ${start.toISOString()}::timestamp))
-        / ${bucketSeconds}::double precision
-      )::int AS bucket,
-      COUNT(*) FILTER (WHERE d."status" = 'SUCCEEDED')::int AS succeeded,
-      COUNT(*) FILTER (WHERE d."status" = 'DEAD_LETTER')::int AS failed
-    FROM "Delivery" d
-    JOIN "Event" e ON e."id" = d."eventId"
-    WHERE e."userId" = ${userId}
-      AND d."createdAt" >= ${start.toISOString()}::timestamp
-      AND d."createdAt" < ${end.toISOString()}::timestamp
-      AND d."status" IN ('SUCCEEDED', 'DEAD_LETTER')
-    GROUP BY 1
-  `;
+  const rows = await run(() =>
+    prisma.$queryRaw<Array<{ bucket: number; succeeded: number; failed: number }>>`
+      SELECT
+        FLOOR(
+          EXTRACT(EPOCH FROM (d."createdAt" - ${start.toISOString()}::timestamp))
+          / ${bucketSeconds}::double precision
+        )::int AS bucket,
+        COUNT(*) FILTER (WHERE d."status" = 'SUCCEEDED')::int AS succeeded,
+        COUNT(*) FILTER (WHERE d."status" = 'DEAD_LETTER')::int AS failed
+      FROM "Delivery" d
+      JOIN "Event" e ON e."id" = d."eventId"
+      WHERE e."userId" = ${userId}
+        AND d."createdAt" >= ${start.toISOString()}::timestamp
+        AND d."createdAt" < ${end.toISOString()}::timestamp
+        AND d."status" IN ('SUCCEEDED', 'DEAD_LETTER')
+      GROUP BY 1
+    `,
+  );
 
   const buckets = buildBucketTimes(
     end,
@@ -405,34 +453,52 @@ export async function getOutcomeSeries(
   };
 }
 
-export async function getEndpointHealth(
+export async function getOutcomeSeries(
   prisma: PrismaClient,
   userId: string,
-  options: { now?: Date; limit?: number } = {},
+  options: { now?: Date } = {},
+): Promise<OutcomeSeriesDto> {
+  return getOutcomeSeriesWithLimiter(
+    prisma,
+    userId,
+    options,
+    createOverviewQueryLimiter(),
+  );
+}
+
+async function getEndpointHealthWithLimiter(
+  prisma: PrismaClient,
+  userId: string,
+  options: { now?: Date; limit?: number },
+  run: QueryLimiter,
 ): Promise<EndpointHealthDto[]> {
   const end = options.now ?? new Date();
   const start = new Date(end.getTime() - OVERVIEW_WINDOW_MS);
   const limit = Math.min(Math.max(options.limit ?? 4, 1), 20);
 
-  const endpoints = await prisma.endpoint.findMany({
-    where: { userId },
-    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    take: limit,
-    select: { id: true, name: true, url: true, status: true },
-  });
+  const endpoints = await run(() =>
+    prisma.endpoint.findMany({
+      where: { userId },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: limit,
+      select: { id: true, name: true, url: true, status: true },
+    }),
+  );
   if (endpoints.length === 0) return [];
 
   const endpointIds = endpoints.map((endpoint) => endpoint.id);
-  const groups = await prisma.delivery.groupBy({
-    by: ["endpointId", "status"],
-    where: {
-      event: { userId },
-      endpointId: { in: endpointIds },
-      createdAt: { gte: start, lt: end },
-      status: { in: [DeliveryStatus.SUCCEEDED, DeliveryStatus.DEAD_LETTER] },
-    },
-    _count: { _all: true },
-  });
+  const groups = await run(() =>
+    prisma.delivery.groupBy({
+      by: ["endpointId", "status"],
+      where: {
+        event: { userId },
+        endpointId: { in: endpointIds },
+        createdAt: { gte: start, lt: end },
+        status: { in: [DeliveryStatus.SUCCEEDED, DeliveryStatus.DEAD_LETTER] },
+      },
+      _count: { _all: true },
+    }),
+  );
 
   const succeededByEndpoint = new Map<string, number>();
   const failedByEndpoint = new Map<string, number>();
@@ -457,19 +523,32 @@ export async function getEndpointHealth(
   });
 }
 
+export async function getEndpointHealth(
+  prisma: PrismaClient,
+  userId: string,
+  options: { now?: Date; limit?: number } = {},
+): Promise<EndpointHealthDto[]> {
+  return getEndpointHealthWithLimiter(
+    prisma,
+    userId,
+    options,
+    createOverviewQueryLimiter(),
+  );
+}
+
 export async function getNavigationCounts(
   prisma: PrismaClient,
   userId: string,
 ): Promise<NavigationCountsDto> {
-  const [endpoints, deadLettersOpen] = await Promise.all([
-    prisma.endpoint.count({ where: { userId } }),
-    prisma.deadLetter.count({
-      where: {
-        status: DeadLetterStatus.OPEN,
-        delivery: { event: { userId } },
-      },
-    }),
-  ]);
+  // Keep the layout's two counts sequential so it does not compete with the
+  // page content for a small connection pool.
+  const endpoints = await prisma.endpoint.count({ where: { userId } });
+  const deadLettersOpen = await prisma.deadLetter.count({
+    where: {
+      status: DeadLetterStatus.OPEN,
+      delivery: { event: { userId } },
+    },
+  });
   return { endpoints, deadLettersOpen };
 }
 
@@ -494,14 +573,15 @@ export async function getOverviewData(
   userId: string,
   now: Date = new Date(),
 ): Promise<OverviewDataDto> {
+  const run = createOverviewQueryLimiter();
   const [summary, volume24h, volume7d, volume30d, outcomes, endpointHealth] =
     await Promise.all([
-      getOverviewSummary(prisma, userId, { now }),
-      getAttemptVolumeSeries(prisma, userId, "24h", { now }),
-      getAttemptVolumeSeries(prisma, userId, "7d", { now }),
-      getAttemptVolumeSeries(prisma, userId, "30d", { now }),
-      getOutcomeSeries(prisma, userId, { now }),
-      getEndpointHealth(prisma, userId, { now, limit: 4 }),
+      getOverviewSummaryWithLimiter(prisma, userId, { now }, run),
+      getAttemptVolumeSeriesWithLimiter(prisma, userId, "24h", { now }, run),
+      getAttemptVolumeSeriesWithLimiter(prisma, userId, "7d", { now }, run),
+      getAttemptVolumeSeriesWithLimiter(prisma, userId, "30d", { now }, run),
+      getOutcomeSeriesWithLimiter(prisma, userId, { now }, run),
+      getEndpointHealthWithLimiter(prisma, userId, { now, limit: 4 }, run),
     ]);
 
   return {
