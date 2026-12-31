@@ -30,9 +30,9 @@ interface AppliedFilters {
 }
 
 const STATUS_BADGE: Record<DeliveryStatus, string> = {
-  PENDING: "bg-amber-400/15 text-amber-200",
-  SUCCEEDED: "bg-emerald-400/15 text-emerald-200",
-  DEAD_LETTER: "bg-rose-400/15 text-rose-200",
+  PENDING: "bg-warning/10 text-warning",
+  SUCCEEDED: "bg-success/10 text-success",
+  DEAD_LETTER: "bg-danger/10 text-danger",
 };
 
 function buildDeliveryParams(filters: AppliedFilters, cursor?: string): URLSearchParams {
@@ -226,14 +226,14 @@ export function DeliveriesViewer({
     <div className="space-y-6">
       <form
         onSubmit={applyFilters}
-        className="flex flex-wrap items-end gap-3 rounded-2xl border border-slate-700/70 bg-slate-900/50 p-4"
+        className="flex flex-wrap items-end gap-3 rounded-2xl border border-line bg-panel p-4"
       >
         <div>
-          <label className="block text-xs font-medium text-slate-400">Status</label>
+          <label className="block text-xs font-medium text-muted">Status</label>
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            className="mt-1 rounded-lg border border-line bg-panel-muted px-3 py-2 text-sm text-foreground"
           >
             <option value="">All statuses</option>
             <option value="PENDING">PENDING</option>
@@ -243,11 +243,11 @@ export function DeliveriesViewer({
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-400">Endpoint</label>
+          <label className="block text-xs font-medium text-muted">Endpoint</label>
           <select
             value={endpointFilter}
             onChange={(e) => setEndpointFilter(e.target.value)}
-            className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+            className="mt-1 rounded-lg border border-line bg-panel-muted px-3 py-2 text-sm text-foreground"
           >
             <option value="">All endpoints</option>
             {endpoints.map((ep) => (
@@ -259,13 +259,13 @@ export function DeliveriesViewer({
         </div>
 
         <div className="min-w-[200px] flex-1">
-          <label className="block text-xs font-medium text-slate-400">Event type</label>
+          <label className="block text-xs font-medium text-muted">Event type</label>
           <input
             type="text"
             value={eventTypeFilter}
             onChange={(e) => setEventTypeFilter(e.target.value)}
             placeholder="e.g. order.created"
-            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600"
+            className="mt-1 w-full rounded-lg border border-line bg-panel-muted px-3 py-2 text-sm text-foreground placeholder:text-muted"
           />
         </div>
 
@@ -273,7 +273,7 @@ export function DeliveriesViewer({
           <button
             type="submit"
             disabled={loadingList}
-            className="rounded-lg bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:opacity-50"
+            className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:opacity-50"
           >
             {loadingList ? "Filtering..." : "Filter"}
           </button>
@@ -281,16 +281,16 @@ export function DeliveriesViewer({
       </form>
 
       {listError ? (
-        <p className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-200">
+        <p className="rounded-lg border border-danger/25 bg-danger/10 p-3 text-sm text-danger">
           {listError}
         </p>
       ) : null}
 
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/50">
+      <div className="overflow-hidden rounded-2xl border border-line bg-panel">
         {visibleDeliveries.length === 0 ? (
-          <p className="p-6 text-sm text-slate-400">No deliveries match the current filters.</p>
+          <p className="p-6 text-sm text-muted">No deliveries match the current filters.</p>
         ) : (
-          <ul className="divide-y divide-slate-800">
+          <ul className="divide-y divide-line">
             {visibleDeliveries.map((item) => {
               const isSelected = selectedId === item.id;
               return (
@@ -306,14 +306,14 @@ export function DeliveriesViewer({
                         >
                           {item.isPaused ? "PENDING (paused)" : item.status}
                         </span>
-                        <span className="text-xs text-slate-400">
+                        <span className="text-xs text-muted">
                           run {item.runNumber} · {item.attemptCount} attempts
                         </span>
                       </div>
-                      <p className="mt-1 text-xs text-slate-400">
-                        Endpoint: <span className="text-slate-200">{item.endpointName}</span>
+                      <p className="mt-1 text-xs text-muted">
+                        Endpoint: <span className="text-foreground">{item.endpointName}</span>
                         {item.lastError ? (
-                          <span className="ml-2 text-rose-300">· {item.lastError}</span>
+                          <span className="ml-2 text-danger">· {item.lastError}</span>
                         ) : null}
                       </p>
                     </div>
@@ -321,39 +321,39 @@ export function DeliveriesViewer({
                     <button
                       type="button"
                       onClick={() => void inspectDelivery(item.id)}
-                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white"
+                      className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-line-strong hover:text-white"
                     >
                       {isSelected ? "Hide attempts" : "Inspect attempts"}
                     </button>
                   </div>
 
                   {isSelected ? (
-                    <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                    <div className="mt-4 rounded-xl border border-line bg-panel-muted p-4">
                       {loadingDetail ? (
-                        <p className="text-xs text-slate-400">Loading attempts...</p>
+                        <p className="text-xs text-muted">Loading attempts...</p>
                       ) : selectedDetail ? (
                         <div className="space-y-3">
-                          <div className="flex flex-wrap gap-4 text-xs text-slate-400">
+                          <div className="flex flex-wrap gap-4 text-xs text-muted">
                             <span>
-                              Event ID: <code className="text-slate-200">{selectedDetail.eventId}</code>
+                              Event ID: <code className="text-foreground">{selectedDetail.eventId}</code>
                             </span>
                             <span>
-                              Payload: <code className="text-slate-200">{selectedDetail.payloadSize} B</code>
+                              Payload: <code className="text-foreground">{selectedDetail.payloadSize} B</code>
                             </span>
                             <span>
-                              Replays: <code className="text-slate-200">{selectedDetail.replayCount}</code>
+                              Replays: <code className="text-foreground">{selectedDetail.replayCount}</code>
                             </span>
                           </div>
 
                           <div className="flex flex-wrap items-end gap-3">
                             <div>
-                              <label className="block text-xs font-medium text-slate-400">
+                              <label className="block text-xs font-medium text-muted">
                                 Attempt status
                               </label>
                               <select
                                 value={attemptStatusFilter}
                                 onChange={(e) => setAttemptStatusFilter(e.target.value)}
-                                className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100"
+                                className="mt-1 rounded-lg border border-line bg-panel-muted px-3 py-1.5 text-xs text-foreground"
                               >
                                 <option value="">All statuses</option>
                                 <option value="PENDING">PENDING</option>
@@ -362,14 +362,14 @@ export function DeliveriesViewer({
                               </select>
                             </div>
                             <div>
-                              <label className="block text-xs font-medium text-slate-400">Run</label>
+                              <label className="block text-xs font-medium text-muted">Run</label>
                               <input
                                 type="number"
                                 min={1}
                                 value={attemptRunFilter}
                                 onChange={(e) => setAttemptRunFilter(e.target.value)}
                                 placeholder="Any"
-                                className="mt-1 w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-600"
+                                className="mt-1 w-24 rounded-lg border border-line bg-panel-muted px-3 py-1.5 text-xs text-foreground placeholder:text-muted"
                               />
                             </div>
                             {!readOnly ? (
@@ -377,7 +377,7 @@ export function DeliveriesViewer({
                                 type="button"
                                 disabled={loadingAttempts}
                                 onClick={() => void applyAttemptFilters()}
-                                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-400 hover:text-white disabled:opacity-50"
+                                className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-accent-strong hover:text-white disabled:opacity-50"
                               >
                                 {loadingAttempts ? "Filtering..." : "Filter attempts"}
                               </button>
@@ -385,13 +385,13 @@ export function DeliveriesViewer({
                           </div>
 
                           {attemptsError ? (
-                            <p className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2 text-xs text-rose-200">
+                            <p className="rounded-lg border border-danger/25 bg-danger/10 p-2 text-xs text-danger">
                               {attemptsError}
                             </p>
                           ) : null}
 
                           {visibleAttempts.length === 0 ? (
-                            <p className="text-xs text-slate-500">
+                            <p className="text-xs text-muted">
                               {attempts.length === 0
                                 ? "No delivery attempts recorded yet."
                                 : "No delivery attempts match the current filters."}
@@ -399,7 +399,7 @@ export function DeliveriesViewer({
                           ) : (
                             <div className="overflow-x-auto">
                               <table className="w-full text-left text-xs">
-                                <thead className="border-b border-slate-800 text-slate-400">
+                                <thead className="border-b border-line text-muted">
                                   <tr>
                                     <th className="py-2 pr-3">Run</th>
                                     <th className="py-2 pr-3">Attempt</th>
@@ -409,7 +409,7 @@ export function DeliveriesViewer({
                                     <th className="py-2">Detail</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                                <tbody className="divide-y divide-line text-muted-strong">
                                   {visibleAttempts.map((a) => (
                                     <tr key={a.id}>
                                       <td className="py-2 pr-3 font-mono">{a.runNumber}</td>
@@ -421,7 +421,7 @@ export function DeliveriesViewer({
                                       <td className="py-2 pr-3 font-mono">
                                         {a.latencyMs !== null ? `${a.latencyMs} ms` : "—"}
                                       </td>
-                                      <td className="py-2 text-slate-400">
+                                      <td className="py-2 text-muted">
                                         {a.failureReason ?? "OK"}
                                       </td>
                                     </tr>
@@ -436,7 +436,7 @@ export function DeliveriesViewer({
                               type="button"
                               disabled={loadingAttempts}
                               onClick={() => void loadMoreAttempts()}
-                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
+                              className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-line-strong hover:text-white disabled:opacity-50"
                             >
                               {loadingAttempts ? "Loading..." : "Load more attempts"}
                             </button>
@@ -458,7 +458,7 @@ export function DeliveriesViewer({
             type="button"
             disabled={loadingMore}
             onClick={() => void loadMoreDeliveries()}
-            className="rounded-lg border border-slate-700 px-4 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-50"
+            className="rounded-lg border border-line px-4 py-2 text-sm font-medium text-foreground transition hover:border-line-strong hover:text-white disabled:opacity-50"
           >
             {loadingMore ? "Loading..." : "Load more deliveries"}
           </button>

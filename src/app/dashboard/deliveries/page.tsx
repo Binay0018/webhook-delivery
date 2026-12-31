@@ -1,4 +1,5 @@
 import { DeliveriesViewer } from "@/components/dashboard/deliveries-viewer";
+import { PageHeader } from "@/components/ui/primitives";
 import { requireDashboardUser } from "@/lib/auth-session";
 import { getPrisma } from "@/lib/db";
 import { listEndpoints } from "@/lib/endpoints/service";
@@ -17,18 +18,11 @@ export default async function DeliveriesPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <p className="text-xs font-semibold tracking-[0.18em] text-sky-300 uppercase">
-          Observability
-        </p>
-        <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white">
-          Deliveries &amp; Attempts
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Filter deliveries by status, endpoint, or event type and inspect per-attempt
-          HTTP statuses, latencies, and failure reasons.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="Observability"
+        title="Deliveries & Attempts"
+        description="Filter deliveries by status, endpoint, or event type and inspect per-attempt HTTP statuses, latencies, and failure reasons."
+      />
 
       <DeliveriesViewer
         initialDeliveries={deliveriesPage.deliveries}

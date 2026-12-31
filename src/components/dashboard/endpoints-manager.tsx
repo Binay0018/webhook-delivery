@@ -16,9 +16,9 @@ export interface EndpointsManagerProps {
 }
 
 const statusStyles: Record<EndpointDto["status"], string> = {
-  ACTIVE: "bg-emerald-400/15 text-emerald-200",
-  DISABLED: "bg-amber-300/15 text-amber-200",
-  AUTO_DISABLED: "bg-rose-400/15 text-rose-200",
+  ACTIVE: "bg-success/10 text-success",
+  DISABLED: "bg-warning/10 text-warning",
+  AUTO_DISABLED: "bg-danger/10 text-danger",
 };
 
 const statusLabels: Record<EndpointDto["status"], string> = {
@@ -212,12 +212,12 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
         />
       ) : null}
 
-      <section className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-6">
+      <section id="add-endpoint" className="scroll-mt-24 rounded-2xl border border-line bg-panel p-6">
         <h2 className="text-lg font-semibold text-white">Add an endpoint</h2>
-        <p className="mt-1 text-sm leading-6 text-slate-400">
+        <p className="mt-1 text-sm leading-6 text-muted">
           HTTPS URLs only; embedded credentials and private/reserved targets are rejected.
           Loopback targets are allowed only in non-production when{" "}
-          <code className="font-mono text-sky-300">ALLOW_LOCALHOST_WEBHOOKS=true</code>.
+          <code className="font-mono text-accent-strong">ALLOW_LOCALHOST_WEBHOOKS=true</code>.
         </p>
         <form onSubmit={handleCreate} className="mt-5 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,1fr)_auto]">
           <div>
@@ -232,7 +232,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               required
               maxLength={80}
               placeholder="Endpoint name"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+              className="w-full rounded-xl border border-line bg-panel-muted px-3 py-2.5 text-sm text-white outline-none placeholder:text-muted focus:border-accent-strong"
             />
           </div>
           <div>
@@ -248,7 +248,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               required
               maxLength={2048}
               placeholder="https://example.com/webhooks"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+              className="w-full rounded-xl border border-line bg-panel-muted px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-muted focus:border-accent-strong"
             />
           </div>
           <div>
@@ -262,24 +262,24 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               onChange={(event) => setEventTypesInput(event.target.value)}
               maxLength={2048}
               placeholder="Event types (blank = all events)"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+              className="w-full rounded-xl border border-line bg-panel-muted px-3 py-2.5 font-mono text-sm text-white outline-none placeholder:text-muted focus:border-accent-strong"
             />
           </div>
           <button
             type="submit"
             disabled={creating}
-            className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-60"
           >
             {creating ? "Creating…" : "Create endpoint"}
           </button>
         </form>
-        <p className="mt-3 text-xs leading-5 text-slate-500">
+        <p className="mt-3 text-xs leading-5 text-muted">
           Event types are comma- or space-separated (for example,{" "}
-          <code className="font-mono text-sky-300">order.created, invoice.paid</code>
+          <code className="font-mono text-accent-strong">order.created, invoice.paid</code>
           ). Leave blank to receive every event type.
         </p>
         {error ? (
-          <p role="alert" className="mt-3 text-sm text-rose-300">
+          <p role="alert" className="mt-3 text-sm text-danger">
             {error}
           </p>
         ) : null}
@@ -288,14 +288,14 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
       <section aria-label="Endpoints" className="space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="text-lg font-semibold text-white">Your endpoints</h2>
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-muted">
             Disabling pauses deliveries without cancelling PENDING rows. Enabling resets
             failures and returns paused rows to the worker outbox.
           </span>
         </div>
 
         {endpoints.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
+          <div className="rounded-2xl border border-dashed border-line p-8 text-center text-sm text-muted">
             No endpoints yet. Add one above, then use its signing secret to verify
             deliveries.
           </div>
@@ -307,7 +307,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
               return (
                 <li
                   key={endpoint.id}
-                  className="rounded-2xl border border-slate-700/70 bg-slate-900/50 p-5"
+                  className="rounded-2xl border border-line bg-panel p-5"
                 >
                   {editing ? (
                     <form
@@ -323,7 +323,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         onChange={(event) => setEditName(event.target.value)}
                         required
                         maxLength={80}
-                        className="rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-white outline-none focus:border-sky-400"
+                        className="rounded-xl border border-line bg-panel-muted px-3 py-2 text-sm text-white outline-none focus:border-accent-strong"
                       />
                       <input
                         aria-label="Edit endpoint URL"
@@ -332,7 +332,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         onChange={(event) => setEditUrl(event.target.value)}
                         required
                         maxLength={2048}
-                        className="rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 font-mono text-sm text-white outline-none focus:border-sky-400"
+                        className="rounded-xl border border-line bg-panel-muted px-3 py-2 font-mono text-sm text-white outline-none focus:border-accent-strong"
                       />
                       <input
                         aria-label="Edit endpoint event types"
@@ -340,19 +340,19 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                         onChange={(event) => setEditEventTypes(event.target.value)}
                         maxLength={2048}
                         placeholder="Event types (blank = all events)"
-                        className="rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 font-mono text-sm text-white outline-none focus:border-sky-400"
+                        className="rounded-xl border border-line bg-panel-muted px-3 py-2 font-mono text-sm text-white outline-none focus:border-accent-strong"
                       />
                       <button
                         type="submit"
                         disabled={busy}
-                        className="rounded-lg bg-sky-400 px-3 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-60"
+                        className="rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-white hover:bg-accent-strong disabled:opacity-60"
                       >
                         {busy ? "Saving…" : "Save"}
                       </button>
                       <button
                         type="button"
                         onClick={() => setEditingId(null)}
-                        className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:text-white"
+                        className="rounded-lg border border-line px-3 py-2 text-sm text-muted-strong hover:text-white"
                       >
                         Cancel
                       </button>
@@ -370,34 +370,34 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                             {statusLabels[endpoint.status]}
                           </span>
                           {endpoint.consecutiveFailures > 0 ? (
-                            <span className="rounded-full bg-slate-700/70 px-2 py-0.5 text-xs text-slate-300">
+                            <span className="rounded-full bg-panel-raised px-2 py-0.5 text-xs text-muted-strong">
                               {endpoint.consecutiveFailures} consecutive failure
                               {endpoint.consecutiveFailures === 1 ? "" : "s"}
                             </span>
                           ) : null}
                         </div>
-                        <p className="mt-2 font-mono text-sm break-all text-sky-200">
+                        <p className="mt-2 font-mono text-sm break-all text-accent-strong">
                           {endpoint.url}
                         </p>
-                        <p className="mt-2 text-xs leading-5 text-slate-400">
+                        <p className="mt-2 text-xs leading-5 text-muted">
                           {endpoint.eventTypes.length === 0 ? (
                             "Subscribes to all event types"
                           ) : (
                             <>
                               Subscribes to{" "}
-                              <span className="font-mono text-sky-200">
+                              <span className="font-mono text-accent-strong">
                                 {endpoint.eventTypes.join(", ")}
                               </span>
                             </>
                           )}
                         </p>
-                        <p className="mt-2 text-xs text-slate-500">
+                        <p className="mt-2 text-xs text-muted">
                           Signing secret created{" "}
                           {formatDateTime(endpoint.currentSecretCreatedAt)} · Endpoint created{" "}
                           {formatDateTime(endpoint.createdAt)}
                         </p>
                         {endpoint.disabledAt ? (
-                          <p className="mt-1 text-xs text-amber-200/80">
+                          <p className="mt-1 text-xs text-warning">
                             Disabled {formatDateTime(endpoint.disabledAt)}
                             {endpoint.disabledReason ? ` — ${endpoint.disabledReason}` : ""}
                           </p>
@@ -409,7 +409,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                           type="button"
                           onClick={() => beginEdit(endpoint)}
                           disabled={busy}
-                          className="rounded-lg border border-slate-700 px-3 py-1.5 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-60"
+                          className="rounded-lg border border-line px-3 py-1.5 text-sm font-medium text-foreground transition hover:border-line-strong hover:text-white disabled:opacity-60"
                         >
                           Edit
                         </button>
@@ -417,7 +417,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                           type="button"
                           onClick={() => handleRotate(endpoint)}
                           disabled={busy}
-                          className="rounded-lg border border-sky-400/40 px-3 py-1.5 text-sm font-medium text-sky-200 transition hover:bg-sky-400/10 disabled:opacity-60"
+                          className="rounded-lg border border-accent/40 px-3 py-1.5 text-sm font-medium text-accent-strong transition hover:bg-accent/10 disabled:opacity-60"
                         >
                           Rotate secret
                         </button>
@@ -426,7 +426,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                             type="button"
                             onClick={() => handleDisable(endpoint)}
                             disabled={busy}
-                            className="rounded-lg border border-amber-300/40 px-3 py-1.5 text-sm font-medium text-amber-200 transition hover:bg-amber-300/10 disabled:opacity-60"
+                            className="rounded-lg border border-warning/25 px-3 py-1.5 text-sm font-medium text-warning transition hover:bg-warning/10 disabled:opacity-60"
                           >
                             {busy ? "Working…" : "Disable"}
                           </button>
@@ -435,7 +435,7 @@ export function EndpointsManager({ initialEndpoints }: EndpointsManagerProps) {
                             type="button"
                             onClick={() => handleEnable(endpoint)}
                             disabled={busy}
-                            className="rounded-lg border border-emerald-400/40 px-3 py-1.5 text-sm font-medium text-emerald-200 transition hover:bg-emerald-400/10 disabled:opacity-60"
+                            className="rounded-lg border border-success/40 px-3 py-1.5 text-sm font-medium text-success transition hover:bg-success/10 disabled:opacity-60"
                           >
                             {busy ? "Working…" : "Enable"}
                           </button>

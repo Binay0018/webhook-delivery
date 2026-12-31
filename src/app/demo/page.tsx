@@ -1,14 +1,23 @@
-import Link from "next/link";
+import packageJson from "../../../package.json";
 import { DeadLettersManager } from "@/components/dashboard/dead-letters-manager";
 import { DeliveriesViewer } from "@/components/dashboard/deliveries-viewer";
-import { MetricsGrid } from "@/components/dashboard/metrics-grid";
+import { OverviewView } from "@/components/dashboard/overview/overview-view";
+import { DashboardShell } from "@/components/shell/dashboard-shell";
+import { Notice, PageHeader } from "@/components/ui/primitives";
 import { getPrisma } from "@/lib/db";
 import { listOpenDeadLetters } from "@/lib/dead-letters/service";
 import { DEMO_USER_ID } from "@/lib/demo-seed";
 import { listEndpoints } from "@/lib/endpoints/service";
+import { getServerEnv } from "@/lib/env";
+import { formatDateTime } from "@/lib/format";
+import {
+  getOverviewData,
+  getTimeWindowAnchor,
+} from "@/lib/observability/overview";
 import {
   getTenantDeliveryDetail,
   getTenantMetrics,
+  listTenantDeliveries,
   listTenantDeliveriesPage,
   type DeliveryDetailDto,
 } from "@/lib/observability/service";
@@ -17,13 +26,25 @@ export const dynamic = "force-dynamic";
 
 export default async function DemoDashboardPage() {
   const prisma = getPrisma();
+  const maxAttempts = getServerEnv().DELIVERY_MAX_ATTEMPTS;
 
-  const [metrics, deliveriesPage, endpoints, deadLetters] = await Promise.all([
-    getTenantMetrics(prisma, DEMO_USER_ID),
-    listTenantDeliveriesPage(prisma, DEMO_USER_ID, { limit: 50 }),
-    listEndpoints(prisma, DEMO_USER_ID),
-    listOpenDeadLetters(prisma, DEMO_USER_ID),
-  ]);
+  // Old seed data must never look empty. Anchor every demo window to the
+  // newest demo delivery instead of the wall clock.
+  const anchor = await getTimeWindowAnchor(prisma, DEMO_USER_ID);
+  // The overview window is half-open [start, end). Add one millisecond to the
+  // anchor so the newest demo delivery itself is included in the anchored window.
+  const windowEnd = anchor ? new Date(anchor.getTime() + 1) : new Date();
+  const anchorIso = anchor ? anchor.toISOString() : null;
+
+  const [overview, metrics, recentFailures, deliveriesPage, endpoints, deadLetters] =
+    await Promise.all([
+      getOverviewData(prisma, DEMO_USER_ID, windowEnd),
+      getTenantMetrics(prisma, DEMO_USER_ID),
+      listTenantDeliveries(prisma, DEMO_USER_ID, { status: "DEAD_LETTER", limit: 4 }),
+      listTenantDeliveriesPage(prisma, DEMO_USER_ID, { limit: 50 }),
+      listEndpoints(prisma, DEMO_USER_ID),
+      listOpenDeadLetters(prisma, DEMO_USER_ID),
+    ]);
   const deliveries = deliveriesPage.deliveries;
 
   const detailEntries = await Promise.all(
@@ -36,41 +57,47 @@ export default async function DemoDashboardPage() {
     Object.fromEntries(detailEntries);
 
   return (
-    <div className="min-h-screen">
-      <header className="border-b border-slate-800/80 bg-slate-950/50 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4">
-          <div className="flex items-center gap-4">
-            <Link href="/" className="text-sm font-semibold tracking-tight text-white">
-              Webhook Delivery
-            </Link>
-            <span className="rounded-full border border-amber-300/40 bg-amber-300/10 px-2.5 py-0.5 text-xs font-medium text-amber-200">
-              Read-only Demo
-            </span>
-          </div>
-          <Link
-            href="/sign-in"
-            className="rounded-lg bg-sky-400 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-300"
-          >
-            Sign in for your own workspace
-          </Link>
-        </div>
-      </header>
+    <DashboardShell
+      mode="demo"
+      user={{ name: "Demo User", email: "demo@example.com" }}
+      counts={{ endpoints: endpoints.length, deadLettersOpen: deadLetters.length }}
+      version={packageJson.version}
+    >
+      <div className="space-y-8">
+        <Notice tone="warning">
+          <strong>Read-only demo.</strong> This page needs no account or session, and
+          mutations and dead-letter replays are disabled.{" "}
+          {anchorIso
+            ? `Time windows are anchored to the newest demo delivery at ${formatDateTime(anchorIso)} instead of the current clock, so seeded data stays visible even when it is old.`
+            : "No demo deliveries are available yet; run the demo seed to populate this view."}
+        </Notice>
 
-      <main className="mx-auto max-w-6xl space-y-10 px-6 py-10">
-        <div className="rounded-xl border border-amber-300/40 bg-amber-300/10 p-4 text-sm text-amber-100">
-          You are viewing seeded read-only demo data (<code className="font-mono">demo-user</code>).
-          Mutations and dead-letter replays are disabled in demo mode.
-        </div>
-
-        <section className="space-y-4">
-          <h1 className="text-2xl font-semibold tracking-tight text-white">
-            Demo Metrics &amp; Queue Health
-          </h1>
-          <MetricsGrid metrics={metrics} />
+        <section id="overview" className="scroll-mt-24">
+          <OverviewView
+            data={overview}
+            metrics={metrics}
+            recentFailures={recentFailures}
+            recentActivity={deliveries.slice(0, 5)}
+            maxAttempts={maxAttempts}
+            windowEndIso={overview.summary.windowEnd}
+            links={{
+              deadLetters: "#demo-dead-letters",
+              deliveries: "#demo-deliveries",
+            }}
+            windowNote={
+              anchorIso
+                ? `Demo windows end at the newest demo delivery · ${formatDateTime(anchorIso)}`
+                : "Demo windows unavailable until demo deliveries are seeded"
+            }
+          />
         </section>
 
-        <section className="space-y-4">
-          <h2 className="text-xl font-semibold text-white">Deliveries &amp; Attempts</h2>
+        <section id="demo-deliveries" className="scroll-mt-24 space-y-5">
+          <PageHeader
+            eyebrow="Read-only demo"
+            title="Deliveries & Attempts"
+            description="Inspect seeded deliveries, attempts, HTTP statuses, and failure reasons. Mutations remain disabled."
+          />
           <DeliveriesViewer
             initialDeliveries={deliveries}
             initialNextCursor={deliveriesPage.nextCursor}
@@ -80,11 +107,15 @@ export default async function DemoDashboardPage() {
           />
         </section>
 
-        <section className="space-y-4">
-          <h2 className="text-xl font-semibold text-white">Open Dead Letters</h2>
+        <section id="demo-dead-letters" className="scroll-mt-24 space-y-5">
+          <PageHeader
+            eyebrow="Read-only demo"
+            title="Open Dead Letters"
+            description="Seeded deliveries that exhausted retries. Replay is disabled in demo mode."
+          />
           <DeadLettersManager initialDeadLetters={deadLetters} readOnly />
         </section>
-      </main>
-    </div>
+      </div>
+    </DashboardShell>
   );
 }

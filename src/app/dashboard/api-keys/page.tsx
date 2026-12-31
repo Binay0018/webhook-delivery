@@ -1,4 +1,5 @@
 import { ApiKeysManager } from "@/components/dashboard/api-keys-manager";
+import { PageHeader } from "@/components/ui/primitives";
 import { listApiKeys } from "@/lib/api-keys";
 import { requireDashboardUser } from "@/lib/auth-session";
 import { getPrisma } from "@/lib/db";
@@ -11,17 +12,19 @@ export default async function ApiKeysPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <p className="text-xs font-semibold tracking-[0.18em] text-sky-300 uppercase">
-          Ingestion credentials
-        </p>
-        <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white">API keys</h1>
-        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">
-          Keys are prefixed with <code className="font-mono text-sky-300">whk_</code>, shown
-          once, and stored only as a SHA-256 hash plus a short display prefix. Revocation is
-          immediate.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="Ingestion credentials"
+        title="API keys"
+        description={
+          <>
+            Keys are prefixed with <code className="font-mono text-accent-strong">whk_</code>,
+            shown once, and stored only as a SHA-256 hash plus a short display prefix.
+            Revocation is immediate. Send keys as{" "}
+            <code className="font-mono text-accent-strong">Authorization: Bearer &lt;key&gt;</code>{" "}
+            to <code className="font-mono text-accent-strong">POST /api/events</code>.
+          </>
+        }
+      />
       <ApiKeysManager initialApiKeys={apiKeys} />
     </div>
   );

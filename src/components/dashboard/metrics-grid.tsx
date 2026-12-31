@@ -1,56 +1,145 @@
-import type { TenantMetricsDto } from "@/lib/observability/service";
+import type { ComponentType, ReactNode } from "react";
+import {
+  ActivityIcon,
+  CheckCircleIcon,
+  ClockIcon,
+  DeliveriesIcon,
+  EndpointIcon,
+  LayersIcon,
+  XCircleIcon,
+  type IconProps,
+} from "@/components/ui/icons";
+import { Card } from "@/components/ui/primitives";
+import {
+  deltaTone,
+  formatInteger,
+  formatLatencyMs,
+  formatPercent,
+  formatSignedMs,
+  formatSignedPercent,
+  formatSignedPoints,
+  type DeltaTone,
+} from "@/lib/observability/overview-format";
+import type { OverviewSummaryDto } from "@/lib/observability/overview";
 
-export function MetricsGrid({ metrics }: { metrics: TenantMetricsDto }) {
-  const successRateDisplay =
-    metrics.successRate === null
-      ? "—"
-      : `${(metrics.successRate * 100).toFixed(1)}%`;
+interface MetricCardProps {
+  label: string;
+  value: string;
+  detail: ReactNode;
+  delta?: string | null;
+  tone?: DeltaTone;
+  icon: ComponentType<IconProps>;
+}
 
-  const p95Display =
-    metrics.p95LatencyMs === null ? "—" : `${metrics.p95LatencyMs} ms`;
+const deltaToneClass: Record<DeltaTone, string> = {
+  positive: "text-success",
+  negative: "text-danger",
+  neutral: "text-muted",
+  none: "text-muted",
+};
 
-  const cards = [
+function MetricCard({ label, value, detail, delta, tone = "none", icon: Icon }: MetricCardProps) {
+  return (
+    <Card className="p-5">
+      <div className="flex items-start justify-between gap-3">
+        <p className="text-[13px] font-medium text-muted">{label}</p>
+        <Icon className="h-[18px] w-[18px] shrink-0 text-accent-strong" />
+      </div>
+      <p className="mt-3 text-[28px] leading-none font-semibold tracking-tight text-foreground">
+        {value}
+      </p>
+      <div className="mt-4 flex min-h-5 items-center justify-between gap-2 text-xs">
+        <span className="truncate text-muted">{detail}</span>
+        {delta ? (
+          <span
+            className={`shrink-0 font-semibold ${deltaToneClass[tone]}`}
+            title="Compared with the previous 24h window"
+          >
+            {delta}
+          </span>
+        ) : null}
+      </div>
+    </Card>
+  );
+}
+
+export function MetricsGrid({
+  summary,
+  queueDepth,
+}: {
+  summary: OverviewSummaryDto;
+  queueDepth: number;
+}) {
+  const primaryCards: MetricCardProps[] = [
     {
-      label: "Success rate",
-      value: successRateDisplay,
-      detail: `${metrics.succeededCount} succeeded · ${metrics.deadLetterCount} dead-lettered`,
+      label: "Total deliveries (24h)",
+      value: formatInteger(summary.totalDeliveries),
+      detail: "Created in window",
+      delta: formatSignedPercent(summary.deltas.totalPercent),
+      tone: deltaTone(summary.deltas.totalPercent),
+      icon: DeliveriesIcon,
     },
     {
-      label: "p95 latency",
-      value: p95Display,
-      detail: "Across recorded delivery attempts",
+      label: "Successful deliveries (24h)",
+      value: formatInteger(summary.succeededDeliveries),
+      detail: "2xx HTTP responses",
+      delta: formatSignedPercent(summary.deltas.succeededPercent),
+      tone: deltaTone(summary.deltas.succeededPercent),
+      icon: CheckCircleIcon,
+    },
+    {
+      label: "Failed deliveries (24h)",
+      value: formatInteger(summary.failedDeliveries),
+      detail: "Dead-lettered",
+      delta: formatSignedPercent(summary.deltas.failedPercent),
+      tone: deltaTone(summary.deltas.failedPercent, true),
+      icon: XCircleIcon,
+    },
+    {
+      label: "Success rate (24h)",
+      value: formatPercent(summary.successRate),
+      detail: "Of completed deliveries",
+      delta: formatSignedPoints(summary.deltas.successRatePoints),
+      tone: deltaTone(summary.deltas.successRatePoints),
+      icon: ActivityIcon,
+    },
+  ];
+
+  const secondaryCards: MetricCardProps[] = [
+    {
+      label: "P95 delivery latency (24h)",
+      value: formatLatencyMs(summary.p95LatencyMs),
+      detail: "Across delivery attempts",
+      delta: formatSignedMs(summary.deltas.p95LatencyMs),
+      tone: deltaTone(summary.deltas.p95LatencyMs, true),
+      icon: ClockIcon,
     },
     {
       label: "Queue depth",
-      value: metrics.queueDepth,
+      value: formatInteger(queueDepth),
       detail: "Pending on active endpoints",
+      icon: LayersIcon,
     },
     {
-      label: "Paused deliveries",
-      value: metrics.pausedCount,
-      detail: "Pending on disabled endpoints",
-    },
-    {
-      label: "Open dead letters",
-      value: metrics.openDeadLetterCount,
-      detail: "Awaiting manual replay",
+      label: "Active endpoints",
+      value: `${formatInteger(summary.activeEndpoints)} / ${formatInteger(summary.totalEndpoints)}`,
+      detail: `${formatInteger(summary.disabledEndpoints)} disabled`,
+      icon: EndpointIcon,
     },
   ];
 
   return (
-    <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-      {cards.map((card) => (
-        <div
-          key={card.label}
-          className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-5"
-        >
-          <p className="text-xs font-semibold tracking-[0.16em] text-slate-400 uppercase">
-            {card.label}
-          </p>
-          <p className="mt-3 text-2xl font-semibold text-white">{card.value}</p>
-          <p className="mt-1 text-xs text-slate-400">{card.detail}</p>
-        </div>
-      ))}
-    </section>
+    <div className="space-y-4">
+      <section aria-label="Delivery summary" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {primaryCards.map((card) => (
+          <MetricCard key={card.label} {...card} />
+        ))}
+      </section>
+      <section aria-label="Queue and endpoint summary" className="grid gap-4 md:grid-cols-3">
+        {secondaryCards.map((card) => (
+          <MetricCard key={card.label} {...card} />
+        ))}
+      </section>
+    </div>
   );
 }

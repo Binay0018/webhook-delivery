@@ -74,35 +74,35 @@ export function DeadLettersManager({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-slate-400">
+        <p className="text-sm text-muted">
           {items.length} open dead letter(s). Replay is allowed only for ACTIVE endpoints.
         </p>
         <button
           type="button"
           disabled={readOnly || replayingAll || items.length === 0}
           onClick={() => void handleReplayAll()}
-          className="rounded-lg bg-sky-400 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-40"
+          className="rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-40"
         >
           {replayingAll ? "Replaying..." : "Replay all active"}
         </button>
       </div>
 
       {notice ? (
-        <p className="rounded-lg border border-emerald-400/40 bg-emerald-400/10 p-3 text-sm text-emerald-200">
+        <p className="rounded-lg border border-success/40 bg-success/10 p-3 text-sm text-success">
           {notice}
         </p>
       ) : null}
       {error ? (
-        <p className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-200">
+        <p className="rounded-lg border border-danger/25 bg-danger/10 p-3 text-sm text-danger">
           {error}
         </p>
       ) : null}
 
-      <div className="overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900/50">
+      <div className="overflow-hidden rounded-2xl border border-line bg-panel">
         {items.length === 0 ? (
-          <p className="p-6 text-sm text-slate-400">No open dead letters.</p>
+          <p className="p-6 text-sm text-muted">No open dead letters.</p>
         ) : (
-          <ul className="divide-y divide-slate-800">
+          <ul className="divide-y divide-line">
             {items.map((item) => {
               const isEndpointActive = item.endpointStatus === "ACTIVE";
               return (
@@ -115,14 +115,14 @@ export function DeadLettersManager({
                       <span className="font-mono text-sm font-medium text-white">
                         {item.eventType}
                       </span>
-                      <span className="rounded-full bg-rose-400/15 px-2 py-0.5 text-xs text-rose-200">
+                      <span className="rounded-full bg-danger/10 px-2 py-0.5 text-xs text-danger">
                         {item.reason ?? "DEAD_LETTER"}
                       </span>
-                      <span className="text-xs text-slate-400">
+                      <span className="text-xs text-muted">
                         Endpoint: {item.endpointName} ({item.endpointStatus})
                       </span>
                     </div>
-                    <p className="mt-1 text-xs text-slate-400">
+                    <p className="mt-1 text-xs text-muted">
                       Run {item.runNumber} · Last status:{" "}
                       <span className="font-mono">{item.lastResponseStatus ?? "—"}</span>
                       {item.lastError ? ` · ${item.lastError}` : ""}
@@ -133,7 +133,7 @@ export function DeadLettersManager({
                     type="button"
                     disabled={readOnly || !isEndpointActive || busyId === item.id}
                     onClick={() => void handleReplayOne(item.id)}
-                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-sky-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                    className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-foreground transition hover:border-accent-strong hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {busyId === item.id ? "Replaying..." : "Replay"}
                   </button>

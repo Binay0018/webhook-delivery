@@ -85,11 +85,12 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
         />
       ) : null}
 
-      <section className="rounded-2xl border border-slate-700/70 bg-slate-900/60 p-6">
+      <section className="rounded-2xl border border-line bg-panel p-6">
         <h2 className="text-lg font-semibold text-white">Create an API key</h2>
-        <p className="mt-1 text-sm leading-6 text-slate-400">
-          API keys authenticate event ingestion in a later phase. Use a separate key per
-          environment or integration so each one can be revoked independently.
+        <p className="mt-1 text-sm leading-6 text-muted">
+          API keys authenticate event ingestion at <code className="font-mono text-accent-strong">POST /api/events</code>.
+          Use a separate key per environment or integration so each one can be revoked
+          independently.
         </p>
         <form onSubmit={handleCreate} className="mt-5 flex flex-col gap-3 sm:flex-row">
           <label htmlFor="api-key-name" className="sr-only">
@@ -103,18 +104,18 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
             required
             maxLength={80}
             placeholder="e.g. Production ingestion"
-            className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2.5 text-sm text-white outline-none placeholder:text-slate-500 focus:border-sky-400"
+            className="min-w-0 flex-1 rounded-xl border border-line bg-panel-muted px-3 py-2.5 text-sm text-white outline-none placeholder:text-muted focus:border-accent-strong"
           />
           <button
             type="submit"
             disabled={creating}
-            className="rounded-xl bg-sky-400 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-60"
           >
             {creating ? "Creating…" : "Create API key"}
           </button>
         </form>
         {error ? (
-          <p role="alert" className="mt-3 text-sm text-rose-300">
+          <p role="alert" className="mt-3 text-sm text-danger">
             {error}
           </p>
         ) : null}
@@ -123,13 +124,13 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
       <section aria-label="API keys" className="space-y-3">
         <div className="flex items-baseline justify-between gap-4">
           <h2 className="text-lg font-semibold text-white">Your API keys</h2>
-          <span className="text-xs text-slate-500">
+          <span className="text-xs text-muted">
             {apiKeys.filter((key) => !key.revokedAt).length} active
           </span>
         </div>
 
         {apiKeys.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-700 p-8 text-center text-sm text-slate-400">
+          <div className="rounded-2xl border border-dashed border-line p-8 text-center text-sm text-muted">
             No API keys yet. Create your first key above.
           </div>
         ) : (
@@ -139,7 +140,7 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
               return (
                 <li
                   key={apiKey.id}
-                  className="flex flex-col gap-4 rounded-2xl border border-slate-700/70 bg-slate-900/50 p-5 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex flex-col gap-4 rounded-2xl border border-line bg-panel p-5 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
@@ -147,17 +148,17 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
                       <span
                         className={`rounded-full px-2 py-0.5 text-xs font-medium ${
                           revoked
-                            ? "bg-slate-700/60 text-slate-300"
-                            : "bg-emerald-400/15 text-emerald-200"
+                            ? "bg-panel-raised text-muted-strong"
+                            : "bg-success/10 text-success"
                         }`}
                       >
                         {revoked ? "Revoked" : "Active"}
                       </span>
                     </div>
-                    <p className="mt-1 font-mono text-xs text-sky-300">
-                      {apiKey.keyPrefix}…<span className="text-slate-600"> (prefix only)</span>
+                    <p className="mt-1 font-mono text-xs text-accent-strong">
+                      {apiKey.keyPrefix}…<span className="text-muted"> (prefix only)</span>
                     </p>
-                    <p className="mt-1 text-xs text-slate-500">
+                    <p className="mt-1 text-xs text-muted">
                       Created {formatDateTime(apiKey.createdAt)} · Last used{" "}
                       {formatDateTime(apiKey.lastUsedAt)}
                       {apiKey.revokedAt ? ` · Revoked ${formatDateTime(apiKey.revokedAt)}` : ""}
@@ -168,7 +169,7 @@ export function ApiKeysManager({ initialApiKeys }: ApiKeysManagerProps) {
                       type="button"
                       onClick={() => handleRevoke(apiKey)}
                       disabled={busyId === apiKey.id}
-                      className="self-start rounded-lg border border-rose-400/40 px-3 py-1.5 text-sm font-medium text-rose-200 transition hover:bg-rose-400/10 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto"
+                      className="self-start rounded-lg border border-danger/40 px-3 py-1.5 text-sm font-medium text-danger transition hover:bg-danger/10 disabled:cursor-not-allowed disabled:opacity-60 sm:self-auto"
                     >
                       {busyId === apiKey.id ? "Revoking…" : "Revoke"}
                     </button>

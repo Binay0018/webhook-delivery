@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { buttonClassName } from "@/components/ui/primitives";
 
 export interface SecretRevealProps {
   title: string;
@@ -25,19 +26,19 @@ export function SecretReveal({ title, secret, note, onDismiss }: SecretRevealPro
   return (
     <section
       aria-label={title}
-      className="rounded-2xl border border-amber-300/40 bg-amber-300/10 p-5"
+      className="rounded-2xl border border-warning/30 bg-warning/10 p-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold tracking-wide text-amber-100 uppercase">
+          <h2 className="text-[11px] font-semibold tracking-[0.16em] text-warning uppercase">
             {title}
           </h2>
-          <p className="mt-1 text-sm text-amber-100/80">{note}</p>
+          <p className="mt-1 text-sm leading-6 text-foreground">{note}</p>
         </div>
         <button
           type="button"
           onClick={onDismiss}
-          className="rounded-lg border border-amber-200/40 px-2.5 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-200/10"
+          className={buttonClassName("secondary", "sm")}
         >
           Dismiss
         </button>
@@ -45,14 +46,14 @@ export function SecretReveal({ title, secret, note, onDismiss }: SecretRevealPro
       <div className="mt-4 flex flex-wrap items-center gap-2">
         <code
           data-testid="revealed-secret"
-          className="min-w-0 flex-1 overflow-x-auto rounded-lg border border-amber-200/30 bg-slate-950/80 px-3 py-2 font-mono text-sm break-all text-amber-50"
+          className="min-w-0 flex-1 overflow-x-auto rounded-xl border border-line bg-panel-muted px-3.5 py-2.5 font-mono text-sm break-all text-foreground"
         >
           {secret}
         </code>
         <button
           type="button"
           onClick={handleCopy}
-          className="rounded-lg bg-amber-200 px-3 py-2 text-sm font-semibold text-slate-950 transition hover:bg-amber-100"
+          className={buttonClassName("primary", "md")}
         >
           {copied ? "Copied" : "Copy"}
         </button>

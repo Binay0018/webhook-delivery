@@ -2,9 +2,11 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { buttonClassName } from "@/components/ui/primitives";
+import { SignOutIcon } from "@/components/ui/icons";
 import { authClient } from "@/lib/auth-client";
 
-export function SignOutButton() {
+export function SignOutButton({ className = "" }: { className?: string }) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -28,16 +30,21 @@ export function SignOutButton() {
   }
 
   return (
-    <div className="flex flex-col items-end gap-1">
+    <div className="space-y-1">
       <button
         type="button"
         onClick={handleSignOut}
         disabled={pending}
-        className="rounded-lg border border-slate-700 px-3 py-2 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+        className={`${buttonClassName("ghost", "sm")} w-full justify-start px-3 py-2.5 text-sm ${className}`}
       >
-        {pending ? "Signing out…" : "Sign out"}
+        <SignOutIcon className="h-[18px] w-[18px]" />
+        {pending ? "Signing out..." : "Sign out"}
       </button>
-      {error ? <p className="text-xs text-rose-300">{error}</p> : null}
+      {error ? (
+        <p role="alert" className="px-3 text-xs text-danger">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

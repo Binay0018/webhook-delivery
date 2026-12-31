@@ -20,12 +20,12 @@ export function SignInButtons({ providers }: SignInButtonsProps) {
 
   if (providers.length === 0) {
     return (
-      <div className="rounded-xl border border-slate-700 bg-slate-900/70 p-5 text-sm leading-6 text-slate-300">
-        <p className="font-medium text-slate-100">No OAuth provider is configured.</p>
+      <div className="rounded-xl border border-line bg-panel p-5 text-sm leading-6 text-muted-strong">
+        <p className="font-medium text-foreground">No OAuth provider is configured.</p>
         <p className="mt-2">
-          Add <code className="font-mono text-sky-300">GITHUB_CLIENT_ID</code> /{" "}
-          <code className="font-mono text-sky-300">GITHUB_CLIENT_SECRET</code> or the Google
-          equivalents to <code className="font-mono text-sky-300">.env</code>, then restart
+          Add <code className="font-mono text-accent-strong">GITHUB_CLIENT_ID</code> /{" "}
+          <code className="font-mono text-accent-strong">GITHUB_CLIENT_SECRET</code> or the Google
+          equivalents to <code className="font-mono text-accent-strong">.env</code>, then restart
           the dev server.
         </p>
       </div>
@@ -59,13 +59,13 @@ export function SignInButtons({ providers }: SignInButtonsProps) {
           type="button"
           onClick={() => handleSignIn(provider)}
           disabled={pendingProvider !== null}
-          className="flex w-full items-center justify-center gap-2 rounded-xl bg-sky-400 px-4 py-3 text-sm font-semibold text-slate-950 transition hover:bg-sky-300 disabled:cursor-not-allowed disabled:opacity-60"
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-4 py-3 text-sm font-semibold text-white transition hover:bg-accent-strong disabled:cursor-not-allowed disabled:opacity-60"
         >
           {pendingProvider === provider ? "Redirecting…" : providerLabels[provider]}
         </button>
       ))}
       {error ? (
-        <p role="alert" className="text-sm text-rose-300">
+        <p role="alert" className="text-sm text-danger">
           {error}
         </p>
       ) : null}
